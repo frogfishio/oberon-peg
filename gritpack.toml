@@ -1,0 +1,14 @@
+[package]
+name = "@oberon/peg"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Read a text in a format of your own: write a grammar (PEG), and get a tree or a call of one procedure for each rule, with the line and column of every mistake."
+keywords = ["oberon", "oberon-07z", "peg", "grammar", "parser", "parsing", "text", "format"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/stdlib" = "^1.2.0"

@@ -1,0 +1,153 @@
+(* Mistakes of the program are named, and told apart from mistakes of the text. *)
+MODULE Peg.MistakesTest;
+IMPORT Check, Peg;
+
+CONST Line = "Line <- name:[a-z]+ ' = ' value:[^\\n]* -> Take";
+
+TYPE Seen = RECORD (Peg.State) name, value: STRING; runs: INTEGER END;
+
+PROCEDURE Take(VAR s: Peg.State; VAR m: Peg.Match);
+BEGIN
+  CASE s OF Seen:
+    INC(s.runs); Peg.GetText(m, "name", s.name); Peg.GetText(m, "value", s.value);
+    IF s.value = "bad" THEN Peg.Refuse(m, "value", "no") END
+  END
+END Take;
+
+PROCEDURE WrongText(VAR s: Peg.State; VAR m: Peg.Match);
+VAR x: STRING;
+BEGIN x := "as it was"; Peg.GetText(m, "nmae", x); ASSERT((x = "as it was") & ~Peg.Good(m)); CASE s OF Seen: INC(s.runs) END
+END WrongText;
+
+PROCEDURE WrongInt(VAR s: Peg.State; VAR m: Peg.Match);
+VAR x: INTEGER;
+BEGIN x := 7; Peg.GetInt(m, "nmae", x); ASSERT((x = 7) & ~Peg.Good(m))
+END WrongInt;
+
+PROCEDURE WrongReal(VAR s: Peg.State; VAR m: Peg.Match);
+VAR x: REAL;
+BEGIN x := 7.0; Peg.GetReal(m, "nmae", x); ASSERT((x = 7.0) & ~Peg.Good(m))
+END WrongReal;
+
+PROCEDURE Gives(source, name: STRING; action: Peg.Action; text, want: STRING; outcome: INTEGER);
+VAR r: Peg.Reader; s: Seen; problem: STRING; ok: BOOLEAN;
+BEGIN
+  Peg.Prepare(r, source); IF name # "" THEN Peg.On(r, name, action) END;
+  ok := Peg.Read(r, text, s, problem);
+  Check.Same(problem, want, source + "\n" + text); Check.Equal(Peg.Outcome(s), outcome, problem); ASSERT(ok = (outcome = Peg.Ok))
+END Gives;
+
+PROCEDURE TestGrammar*;
+VAR r, unprepared: Peg.Reader; s: Seen; none: Peg.Grammar; problem: STRING;
+BEGIN
+  Gives("Line <- nme -> Take", "Take", Take, "a = 1", "the grammar, 1:9: there is no rule nme", Peg.BadGrammar);
+  Gives("A <- " + Check.Times("(", 101) + "'a'" + Check.Times(")", 101), "Take", Take, "a",
+        "the grammar, 1:106: too many parentheses inside each other", Peg.TooLarge);
+  Peg.PrepareCompiled(r, none); Peg.On(r, "Take", Take);
+  ASSERT(~Peg.Read(r, "a = 1", s, problem) & (Peg.Outcome(s) = Peg.NoGrammar)); Check.Same(problem, "the grammar was not compiled", "none");
+  Peg.On(unprepared, "Take", Take); ASSERT(~Peg.Read(unprepared, "a = 1", s, problem)); Check.Equal(Peg.Outcome(s), Peg.NoGrammar, "no Prepare");
+  Check.Same(problem, "the grammar was not compiled", "no Prepare")
+END TestGrammar;
+
+PROCEDURE TestNames*;
+CONST Asks = " asks for nmae, but the grammar keeps nothing under that name";
+      Empty = "Line <- (name:[a-z]+)? '=' (other:'x')? -> Take";
+VAR r: Peg.Reader; s: Seen; problem: STRING;
+BEGIN
+  Gives(Line, "Tkae", Take, "a = 1", "Peg.On names Tkae, but the grammar never goes to it", Peg.BadProgram);
+  Gives(Line, "", Take, "a = 1", "the grammar goes to Take, but Peg.On never named a procedure for it", Peg.BadProgram);
+  Gives(Line, "Take", WrongText, "a = 1", "Peg.GetText" + Asks, Peg.BadProgram);
+  Gives(Line, "Take", WrongInt, "a = 1", "Peg.GetInt" + Asks, Peg.BadProgram);
+  Gives(Line, "Take", WrongReal, "a = 1", "Peg.GetReal" + Asks, Peg.BadProgram);
+  (* The match kept no part at all. This was silent before 1.0.0. *)
+  Gives(Empty, "Take", WrongText, "=", "Peg.GetText" + Asks, Peg.BadProgram);
+  (* The first mistake counts, and a wrong text does not hide it. *)
+  Peg.Prepare(r, Line); Peg.On(r, "One", Take); Peg.On(r, "Two", Take); Peg.On(r, "Take", Take);
+  ASSERT(~Peg.Read(r, "???", s, problem)); Check.Same(problem, "Peg.On names One, but the grammar never goes to it", "the first");
+  Check.Equal(s.runs, 0, "no action")
+END TestNames;
+
+PROCEDURE TakeWord(VAR s: Peg.State; VAR m: Peg.Match);
+BEGIN CASE s OF Seen: INC(s.runs); s.value := "as it was"; Peg.GetText(m, "w", s.value); s.name := s.name + s.value + ";" END
+END TakeWord;
+
+(* Which rule keeps a part. A `Get` in another rule is a mistake of the program, and is never silent. *)
+PROCEDURE TestKept*;
+CONST
+  Levels = "L <- 'x' / a -> Take\na <- '<' b '>'\nb <- '[' c ']'\nc <- w:[a-z]+";
+  Itself = "L <- 'x' / v -> Take\nv <- '(' v ')' / w:'a'";
+  Both = "L <- 'x' / v -> Take\nv <- '(' u ')' / 'b'\nu <- '[' v ']' / w:'a'";
+
+  PROCEDURE Sees(source, text, want: STRING);
+  VAR r: Peg.Reader; s: Seen; problem: STRING;
+  BEGIN
+    Peg.Prepare(r, source); Peg.On(r, "Take", TakeWord);
+    IF Peg.Read(r, text, s, problem) THEN problem := s.name END;
+    Check.Same(problem, want, source)
+  END Sees;
+
+BEGIN
+  (* one capital letter, or an arrow *)
+  Sees("L <- v ',' [0-9]+ -> Take\nv <- w:[a-z]+", "abc,12", "abc;");
+  Sees("L <- V ',' [0-9]+ -> Take\nV <- w:[a-z]+", "abc,12", "Peg.GetText asks for w in the rule L, but the rule V keeps it");
+  Sees("L <- v ',' [0-9]+ -> Take\nv <- w:[a-z]+ -> Take", "abc,12", "Peg.GetText asks for w in the rule L, but the rule v keeps it");
+  Gives("L <- x:V -> Take\nV <- nmae:[0-9]", "Take", WrongInt, "1", "Peg.GetInt asks for nmae in the rule L, but the rule V keeps it", Peg.BadProgram);
+  Gives("L <- x:V -> Take\nV <- nmae:[0-9]", "Take", WrongReal, "1", "Peg.GetReal asks for nmae in the rule L, but the rule V keeps it", Peg.BadProgram);
+  Sees("L <- x:(w:'a' 'b') -> Take", "ab", "Peg.GetText asks for w in the rule L, but the part x keeps it");
+  (* not there this time, but the rule can keep it: also through small rules that use each other *)
+  Sees("L <- 'x' (v)? -> Take\nv <- w:[a-z]+", "x", "as it was;");
+  Sees("L <- 'x' / v -> Take\nv <- '(' u ')' / w:'a'\nu <- v", "x", "as it was;"); Sees("L <- 'x' / v -> Take\nv <- '(' u ')' / w:'a'\nu <- v", "((a))", "a;");
+  Sees("L <- ('x' / 'y' / w:'z')* -> Take", "xy", "as it was;"); Sees("L <- &'x' !'y' 'x' (w:'z')? -> Take", "x", "as it was;");
+  (* three levels of small rules, one that uses itself, and two that use each other: there, and absent *)
+  Sees(Levels, "<[ab]>", "ab;"); Sees(Levels, "x", "as it was;");
+  Sees(Itself, "((a))", "a;"); Sees(Itself, "x", "as it was;");
+  Sees(Both, "([(a)])", "a;"); Sees(Both, "([b])", "as it was;"); Sees(Both, "x", "as it was;");
+  (* a small rule keeps it too, but only for the rule that is named *)
+  Sees("L <- 'x' M -> Take\nv <- w:'y'\nM <- v", "xy", "Peg.GetText asks for w in the rule L, but the rule M keeps it");
+  (* the search ends also where nothing is found *)
+  Sees("L <- 'x' / v -> Take\nv <- '(' u ')' / 'b'\nu <- '[' v ']' / 'a'", "x", "Peg.GetText asks for w, but the grammar keeps nothing under that name");
+  Sees("L <- v M -> Take\nv <- '(' v ')' / 'b'\nM <- w:'a'", "(b)a", "Peg.GetText asks for w in the rule L, but the rule M keeps it");
+  (* what & and ! look at is never kept *)
+  Sees("L <- &(w:'x') 'x' -> Take", "x", "Peg.GetText asks for w, but the grammar keeps nothing under that name");
+  Sees("L <- !(w:'y') 'x' -> Take", "x", "Peg.GetText asks for w, but the grammar keeps nothing under that name");
+  (* the name of a rule that gives a node *)
+  Sees("L <- 'x' w? -> Take\nw <- 'y' -> Take", "x", "as it was;");
+  (* of several parts the first *)
+  Sees("L <- w:[a-z] (',' w:[a-z])* -> Take", "a,b,c", "a;")
+END TestKept;
+
+PROCEDURE TestText*;
+VAR r: Peg.Reader; s: Seen; problem: STRING;
+BEGIN
+  Gives(Line, "Take", Take, "a = 1", "", Peg.Ok);
+  Gives(Line, "Take", Take, "a: 1", "1:2: expected [a-z] or \" = \"", Peg.NoMatch);
+  Gives(Line, "Take", Take, "a = bad", "1:5: no", Peg.Refused);
+  Gives("A <- '(' A ')' / 'a'", "", Take, Check.Times("(", 5000), "1:4097: nested too deeply", Peg.TooDeep);
+  (* The same state again: the outcome is that of the last text. *)
+  Peg.Prepare(r, Line); Peg.On(r, "Take", Take);
+  ASSERT(~Peg.Read(r, "a = bad", s, problem)); ASSERT(Peg.Read(r, "a = 1", s, problem)); Check.Equal(Peg.Outcome(s), Peg.Ok, "again");
+  Check.Same(problem, "", "again")
+END TestText;
+
+(* What beginners write, and what they read then. *)
+PROCEDURE TestSlips*;
+BEGIN
+  Check.Same(Peg.Explain("Line <- [a-z]+ '\n'"), "1:16: this text has no closing quote", "no ::raw");
+  Check.Same(Peg.Explain("Line = [a-z]+"), "1:1: a rule begins with its name and <-", "= for <-");
+  Check.Same(Peg.Explain("Line <- 'a' | 'b'"), "1:13: write / between two choices", "| for /");
+  Check.Same(Peg.Explain("File <- Line*\nLine <- name [0-9]\nnam <- 'x'"), "2:9: there is no rule name", "a name for a rule");
+  Check.Gives("File <- Line*\nLine <- [a-z]+ ' = ' .* '\\n'", "a = 1\nb = 2\n", "3:1: expected any character or \"\\n\"");
+  Check.Gives("File <- Line*\nLine <- [a-z]+ ' = ' [0-9]+ '\\n'", "a = 1\r\n", "1:6: expected [0-9] or \"\\n\"");
+  Check.Gives("File <- Line*\nLine <- [a-z]+ ' = ' [0-9]+ '\\n'", "a = 1\n\nb = 2\n", "2:1: expected Line or the end");
+  (* the end of a line as README.md writes it: from Windows, and a last line without one *)
+  Check.Gives("File <- Line*\nLine <- Value end\nValue <- [^\\r\\n]+\nend <- '\\r'? '\\n' / !.", "a\r\nb\nc", "File(Line(Value'a') Line(Value'b') Line(Value'c'))");
+  (* at most eight things in one message *)
+  Check.Gives("A <- 'x' ('a' / 'b' / 'c' / 'd' / 'e' / 'f' / 'g' / 'h')", "x",
+              "1:2: expected \"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\" or \"h\"");
+  Check.Gives("A <- 'x' ('a' / 'b' / 'c' / 'd' / 'e' / 'f' / 'g' / 'h' / 'i')", "x",
+              "1:2: expected \"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\" or something else");
+  (* white space that may stand there is not in the message, see LIMITS.md *)
+  Check.Gives("File <- Line*\nLine <- [a-z]+ sp '=' sp [0-9]+ sp '\\n'\nsp <- ' '*", "a = 1 x\n", "1:7: expected \"\\n\"")
+END TestSlips;
+
+END Peg.MistakesTest.

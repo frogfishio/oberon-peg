@@ -1,0 +1,644 @@
+MODULE Peg;
+(* Reads a grammar: its text into a tree of parts, then the checks, then the instructions. A second part of Peg. It uses only fixed
+   arrays, STRING and BYTES, so that a compiler could run it, as Oberon's does with the reader of `::regex`. *)
+
+CONST
+  MostGrammar = 32768;   (* characters *)   (* LIMITS.md#size-of-a-grammar *)
+  MostItems = 8192;      (* parts of all rules together *)   (* LIMITS.md#size-of-a-grammar *)
+  MostRules = 1000;   (* LIMITS.md#size-of-a-grammar *)
+  MostNested = 100;      (* parentheses *)   (* LIMITS.md#size-of-a-grammar *)
+  MostRanges = 256;      (* in one set *)   (* LIMITS.md#size-of-a-grammar *)
+  MostCode = 3 * MostItems + MostRules + 2000 + 2;   (* LIMITS.md#size-of-a-grammar *)
+
+  (* Kinds of an item. The first three are also instructions. *)
+  RefItem = 3; CatItem = 4; AltItem = 5; StarItem = 6; PlusItem = 7; OptItem = 8; AndItem = 9; NotItem = 10;
+  KeepItem = 11;         (* name:e *)
+  MostCaptures = 2000;   (* LIMITS.md#size-of-a-grammar *)
+
+TYPE
+  Item = RECORD
+    kind, first, next: INTEGER;   (* its own first item, and the one beside it *)
+    x, y: INTEGER;                (* Set and Lit: x is the part. RefItem: place and length of the name, then x is the rule.
+                                     KeepItem: place and length of the name *)
+    at, rule: INTEGER;            (* its place in the grammar, and the rule it belongs to *)
+    empty, sure: BOOLEAN          (* it can match nothing; it can never fail *)
+  END;
+  Definition = RECORD
+    at, count: INTEGER;           (* its name *)
+    body, start: INTEGER;         (* item, instruction *)
+    edges, state, by: INTEGER;    (* for the search for left recursion *)
+    arrow: ARRAY 2 OF INTEGER;    (* what it goes to, from 1 in `arrows` *)   (* LIMITS.md#arrows-of-a-rule *)
+    used, shows: BOOLEAN          (* the start reaches it; it is or reaches a rule with a node *)
+  END;
+
+PROCEDURE IsLetter(c: INTEGER): BOOLEAN;
+RETURN (c >= ORD("a")) & (c <= ORD("z")) OR (c >= ORD("A")) & (c <= ORD("Z")) END IsLetter;
+
+PROCEDURE IsDigit(c: INTEGER): BOOLEAN;
+RETURN (c >= ORD("0")) & (c <= ORD("9")) END IsDigit;
+
+PROCEDURE ReadGrammar(source: STRING; VAR g: Grammar; VAR at: INTEGER; VAR why: STRING): INTEGER;
+VAR
+  item: ARRAY MostItems + 1 OF Item; items: INTEGER;   (* from 1 *)
+  rule: ARRAY MostRules OF Definition; rules: INTEGER;
+  op, cx, cy: ARRAY MostCode OF INTEGER; n: INTEGER;
+  kept: ARRAY MostCaptures OF INTEGER; captures: INTEGER;   (* the items *)
+  arrows: ARRAY MostArrows + 1 OF STRING; arrowCount: INTEGER;
+  letters: STRING; parts: BYTES; partCount: INTEGER;
+  i, r, status: INTEGER;   (* i is the place of the reader *)
+
+  (* Only the first mistake counts. *)
+  PROCEDURE Refuse(place: INTEGER; text: STRING);
+  BEGIN IF status = Ok THEN status := BadGrammar; at := place; why := text END
+  END Refuse;
+
+  PROCEDURE Full(place: INTEGER; text: STRING);
+  BEGIN IF status = Ok THEN Refuse(place, text); status := TooLarge END
+  END Full;
+
+  PROCEDURE Peek(place: INTEGER): INTEGER;
+  VAR c: INTEGER;
+  BEGIN IF place < LEN(source) THEN c := ORD(source[place]) ELSE c := -1 END
+  RETURN c END Peek;
+
+  PROCEDURE Is(place: INTEGER; c: CHAR): BOOLEAN;
+  RETURN Peek(place) = ORD(c) END Is;
+
+  PROCEDURE Name(place, count: INTEGER): STRING;
+  RETURN Slice(source, place, count) END Name;
+
+  PROCEDURE SameName(a, b, count: INTEGER): BOOLEAN;
+  VAR k: INTEGER;
+  BEGIN
+    WHILE (k < count) & (source[a + k] = source[b + k]) DO INC(k) END
+  RETURN k = count END SameName;
+
+  (* ---- Reading ---- *)
+
+  (* The place after white space and comments. *)
+  PROCEDURE After(place: INTEGER): INTEGER;
+  VAR on: BOOLEAN;
+  BEGIN
+    on := TRUE;
+    WHILE on DO
+      IF Is(place, " ") OR Is(place, "\n") OR Is(place, "\t") OR Is(place, "\r") THEN INC(place)
+      ELSIF Is(place, "#") THEN WHILE (place < LEN(source)) & ~Is(place, "\n") DO INC(place) END
+      ELSE on := FALSE END
+    END
+  RETURN place END After;
+
+  PROCEDURE NameEnd(place: INTEGER): INTEGER;
+  BEGIN
+    IF IsLetter(Peek(place)) THEN WHILE IsLetter(Peek(place)) OR IsDigit(Peek(place)) DO INC(place) END END
+  RETURN place END NameEnd;
+
+  (* Whether a rule is defined here: a name and an arrow. *)
+  PROCEDURE Defines(place: INTEGER): BOOLEAN;
+  VAR end: INTEGER;
+  BEGIN end := NameEnd(place)
+  RETURN (end > place) & Is(After(end), "<") & Is(After(end) + 1, "-") END Defines;
+
+  (* What other notations have, and what to write here. *)
+  PROCEDURE RefuseForeign(place: INTEGER);
+  BEGIN
+    IF Is(place, "|") THEN Refuse(place, "write / between two choices")
+    ELSIF Is(place, ";") THEN Refuse(place, "leave out the ; because a rule ends where the next one begins")
+    ELSIF Is(place, ":") THEN Refuse(place, "write name:e to keep a part, without a space before the :")
+    ELSIF Is(place, "{") THEN Refuse(place, "there is no count such as {3}. Write the part as often as it must stand there") END
+  END RefuseForeign;
+
+  PROCEDURE NewItem(kind, first, place: INTEGER): INTEGER;
+  BEGIN
+    IF items = MostItems THEN Full(place, "this grammar is too large")
+    ELSE
+      INC(items); item[items].kind := kind; item[items].first := first; item[items].at := place; item[items].rule := rules - 1
+    END
+  RETURN items END NewItem;
+
+  PROCEDURE NewPart(a, b, c, d: INTEGER): INTEGER;
+  VAR bytes: ARRAY PartBytes OF BYTE;
+  BEGIN
+    PutNumber(bytes, 0, 4, a); PutNumber(bytes, 4, 4, b); PutNumber(bytes, 8, 4, c); PutNumber(bytes, 12, 4, d);
+    parts := TakeBytes(parts) + BYTES(bytes); INC(partCount)
+  RETURN partCount - 1 END NewPart;
+
+  (* One character of a text or a set, which may be written with a backslash. *)
+  PROCEDURE Character(): INTEGER;
+  VAR c, start, digits, d: INTEGER;
+  BEGIN
+    start := i; c := Peek(i); INC(i);
+    IF c = ORD("\\") THEN
+      c := Peek(i); INC(i);
+      IF c = ORD("n") THEN c := 10 ELSIF c = ORD("r") THEN c := 13 ELSIF c = ORD("t") THEN c := 9 ELSIF c = ORD("0") THEN c := 0
+      ELSIF (c = ORD("u")) & Is(i, "{") THEN
+        INC(i); c := 0; d := 0;
+        WHILE (d >= 0) & (digits <= 6) DO   (* LIMITS.md#fixed-by-the-formats *)
+          d := Peek(i);
+          IF IsDigit(d) THEN d := d - ORD("0")
+          ELSIF (d >= ORD("a")) & (d <= ORD("f")) THEN d := d - ORD("a") + 10
+          ELSIF (d >= ORD("A")) & (d <= ORD("F")) THEN d := d - ORD("A") + 10
+          ELSE d := -1 END;
+          IF d >= 0 THEN c := 16 * c + d; INC(digits); INC(i) END
+        END;
+        IF ~Is(i, "}") OR (digits = 0) OR (digits > 6) OR (c > 10FFFFH) OR (c >= 0D800H) & (c < 0E000H) THEN   (* LIMITS.md#fixed-by-the-formats *)
+          Refuse(start, "\\u{...} needs the number of a character, 1 to 6 hexadecimal digits"); c := 0
+        END;
+        INC(i)
+      ELSIF (c >= 0) & (c < 128) & ((c = ORD("\\")) OR (c = ORD("'")) OR (c = ORD("\"")) OR (c = ORD("[")) OR (c = ORD("]"))
+            OR (c = ORD("-")) OR (c = ORD("^"))) THEN
+      ELSE Refuse(start, "unknown escape. There are \\n \\r \\t \\0 \\\\ \\' \\\" \\[ \\] \\- \\^ and \\u{20AC}"); c := 0 END
+    END
+  RETURN c END Character;
+
+  PROCEDURE ReadText(): INTEGER;
+  VAR quote, start, from, count, c, result: INTEGER;
+  BEGIN
+    start := i; quote := Peek(i); INC(i); from := LEN(letters);
+    WHILE (status = Ok) & (Peek(i) # quote) DO
+      IF (Peek(i) < 0) OR Is(i, "\n") THEN Refuse(start, "this text has no closing quote")
+      ELSE c := Character(); letters := TakeText(letters) + STR(CHR(c)); INC(count) END
+    END;
+    INC(i);
+    IF (status = Ok) & (count = 0) THEN Refuse(start, "an empty text matches everywhere. Use ? to make something optional") END;
+    result := NewItem(Lit, 0, start); item[result].x := NewPart(from, count, 0, 0)
+  RETURN result END ReadText;
+
+  PROCEDURE ReadSet(): INTEGER;
+  VAR lo, hi: ARRAY MostRanges + 1 OF INTEGER; ranges, start, from, c, d, k, low, first, place, result: INTEGER; without: BOOLEAN;
+
+    (* Keep the ranges sorted and apart. *)
+    PROCEDURE Add(low, high: INTEGER);
+    VAR k, m, gone: INTEGER;
+    BEGIN
+      WHILE (k < ranges) & (hi[k] + 1 < low) DO INC(k) END;
+      m := k;
+      WHILE (m < ranges) & (lo[m] <= high + 1) DO
+        IF lo[m] < low THEN low := lo[m] END;
+        IF hi[m] > high THEN high := hi[m] END;
+        INC(m)
+      END;
+      gone := m - k;
+      IF gone = 0 THEN
+        IF ranges = MostRanges THEN Full(start, "this set has too many ranges")
+        ELSE FOR m := ranges - 1 TO k BY -1 DO lo[m + 1] := lo[m]; hi[m + 1] := hi[m] END; INC(ranges) END
+      ELSIF gone > 1 THEN
+        FOR m := m TO ranges - 1 DO lo[m - gone + 1] := lo[m]; hi[m - gone + 1] := hi[m] END;
+        ranges := ranges - gone + 1
+      END;
+      IF status = Ok THEN lo[k] := low; hi[k] := high END
+    END Add;
+
+    (* No CHAR lies between D800H and DFFFH. *)
+    PROCEDURE Put(low, high: INTEGER);
+    BEGIN
+      IF (low >= 0D800H) & (low < 0E000H) THEN low := 0E000H END;
+      IF (high >= 0D800H) & (high < 0E000H) THEN high := 0D7FFH END;   (* LIMITS.md#fixed-by-the-formats *)
+      IF low <= high THEN letters := TakeText(letters) + STR(CHR(low)); letters := TakeText(letters) + STR(CHR(high)) END
+    END Put;
+
+  BEGIN
+    start := i; INC(i); without := Is(i, "^"); IF without THEN INC(i) END;
+    first := i;
+    WHILE (status = Ok) & ~Is(i, "]") DO
+      place := i;
+      IF (Peek(i) < 0) OR Is(i, "\n") THEN Refuse(start, "this set has no closing ]")
+      ELSIF Is(i, "-") & (i # first) & ~Is(i + 1, "]") THEN Refuse(i, "write \\- for a hyphen inside a set")
+      ELSE
+        c := Character(); d := c;
+        IF Is(i, "-") & ~Is(i + 1, "]") & (Peek(i + 1) >= 0) & ~Is(i + 1, "\n") THEN INC(i); d := Character() END;
+        IF d < c THEN Refuse(place, "this range runs backwards") END;
+        IF status = Ok THEN Add(c, d) END
+      END
+    END;
+    INC(i);
+    IF (status = Ok) & (ranges = 0) THEN Refuse(start, "an empty set matches nothing") END;
+    from := LEN(letters);
+    IF without THEN
+      low := 0;
+      FOR k := 0 TO ranges - 1 DO Put(low, lo[k] - 1); low := hi[k] + 1 END;
+      Put(low, 10FFFFH);   (* LIMITS.md#fixed-by-the-formats *)
+      IF LEN(letters) = from THEN Refuse(start, "this set leaves no character") END
+    ELSE FOR k := 0 TO ranges - 1 DO Put(lo[k], hi[k]) END END;
+    result := NewItem(Set, 0, start);
+    IF status = Ok THEN
+      k := LEN(letters); Append(letters, source, start, i - start);
+      item[result].x := NewPart(from, k - from, k, i - start)
+    END
+  RETURN result END ReadSet;
+
+  PROCEDURE ReadChoice(depth: INTEGER): INTEGER;
+  VAR first, last, one, start: INTEGER; on: BOOLEAN;
+
+    PROCEDURE ReadSequence(): INTEGER;
+    VAR first, last, one, start: INTEGER;
+
+      PROCEDURE Begins(): BOOLEAN;
+      VAR c: INTEGER;
+      BEGIN c := Peek(i)
+      RETURN (c = ORD("'")) OR (c = ORD("\"")) OR (c = ORD("[")) OR (c = ORD(".")) OR (c = ORD("(")) OR (c = ORD("&"))
+             OR (c = ORD("!")) OR IsLetter(c) & ~Defines(i) END Begins;
+
+      PROCEDURE ReadItem(): INTEGER;
+      VAR start, before, result, end, kind, name, nameEnd: INTEGER;
+      BEGIN
+        start := i; before := 0; name := i; nameEnd := NameEnd(i);
+        IF (nameEnd > i) & Is(nameEnd, ":") THEN
+          i := After(nameEnd + 1);
+          IF Is(i, "&") OR Is(i, "!") THEN Refuse(i, "& and ! take no characters, so there is nothing to keep")
+          ELSIF ~Begins() THEN Refuse(i, "something to match must follow the name and :") END
+        ELSE nameEnd := i END;
+        IF Is(i, "&") THEN before := AndItem ELSIF Is(i, "!") THEN before := NotItem END;
+        IF before # 0 THEN i := After(i + 1) END;
+        IF Is(i, "'") OR Is(i, "\"") THEN result := ReadText()
+        ELSIF Is(i, "[") THEN result := ReadSet()
+        ELSIF Is(i, ".") THEN result := NewItem(Any, 0, i); INC(i)
+        ELSIF Is(i, "(") THEN
+          end := i;
+          IF depth = MostNested THEN Full(i, "too many parentheses inside each other")
+          ELSE
+            INC(i); result := ReadChoice(depth + 1);
+            IF Is(i, ")") THEN INC(i) ELSE RefuseForeign(i); Refuse(end, "this ( is never closed") END
+          END
+        ELSIF IsLetter(Peek(i)) & ~Defines(i) THEN
+          end := NameEnd(i); result := NewItem(RefItem, 0, i); item[result].x := i; item[result].y := end - i; i := end;
+          IF Is(i, "_") THEN Refuse(i, "the name of a rule has only letters and digits") END
+        ELSE Refuse(i, "something to match must follow & or !") END;
+        i := After(i);
+        IF status = Ok THEN
+          kind := 0;
+          IF Is(i, "*") THEN kind := StarItem ELSIF Is(i, "+") THEN kind := PlusItem ELSIF Is(i, "?") THEN kind := OptItem END;
+          IF kind # 0 THEN
+            result := NewItem(kind, result, i); i := After(i + 1);
+            IF Is(i, "*") OR Is(i, "+") OR Is(i, "?") THEN Refuse(i, "only one of * + ? may follow. Use parentheses for more") END
+          END;
+          IF nameEnd > name THEN
+            IF kind = OptItem THEN Refuse(name, "write (name:e)? to keep something optional") END;
+            IF captures = MostCaptures THEN Full(name, "this grammar keeps too many parts")
+            ELSE
+              result := NewItem(KeepItem, result, name); item[result].x := name; item[result].y := nameEnd - name;
+              kept[captures] := result; INC(captures)
+            END
+          END;
+          IF before # 0 THEN result := NewItem(before, result, start) END
+        END
+      RETURN result END ReadItem;
+
+    BEGIN
+      i := After(i); start := i; first := 0;
+      WHILE (status = Ok) & Begins() DO
+        one := ReadItem();
+        IF first = 0 THEN first := one ELSE item[last].next := one END;
+        last := one
+      END;
+      IF (status = Ok) & (first = 0) THEN
+        IF Is(i, "*") OR Is(i, "+") OR Is(i, "?") THEN Refuse(i, "there is nothing before this to repeat")
+        ELSE Refuse(i, "something to match must stand here. Use ? to make a part optional") END
+      END;
+      IF (status = Ok) & (first # last) THEN first := NewItem(CatItem, first, start) END
+    RETURN first END ReadSequence;
+
+  BEGIN
+    i := After(i); start := i; first := 0; on := TRUE;
+    WHILE on & (status = Ok) DO
+      one := ReadSequence();
+      IF first = 0 THEN first := one ELSE item[last].next := one END;
+      last := one; on := Is(i, "/"); IF on THEN INC(i) END
+    END;
+    IF (status = Ok) & (first # last) THEN first := NewItem(AltItem, first, start) END
+  RETURN first END ReadChoice;
+
+  (* What a rule goes to: names after ->, which may be qualified. *)
+  PROCEDURE ReadArrows(r: INTEGER);
+  VAR end, k, n: INTEGER; name: STRING;
+  BEGIN
+    WHILE (status = Ok) & Is(i, "-") & Is(i + 1, ">") DO
+      i := After(i + 2); end := NameEnd(i);
+      WHILE (end > i) & Is(end, ".") & (NameEnd(end + 1) > end + 1) DO end := NameEnd(end + 1) END;
+      IF end = i THEN Refuse(i, "a name must follow ->")
+      ELSIF n = 2 THEN Refuse(i, "a rule can go to two names at most")
+      ELSE
+        name := Name(i, end - i); k := 1;
+        WHILE (k <= arrowCount) & (arrows[k] # name) DO INC(k) END;
+        IF k > MostArrows THEN Full(i, "this grammar goes to too many names")
+        ELSE arrows[k] := name; IF k > arrowCount THEN arrowCount := k END; rule[r].arrow[n] := k; INC(n) END;
+        i := After(end)
+      END
+    END
+  END ReadArrows;
+
+  PROCEDURE ReadRules;
+  VAR end, k, start, body: INTEGER;
+  BEGIN
+    i := After(0);
+    IF i = LEN(source) THEN Refuse(i, "the grammar has no rule") END;
+    WHILE (status = Ok) & (i < LEN(source)) DO
+      IF ~Defines(i) THEN
+        RefuseForeign(i);
+        IF Is(i, ")") THEN Refuse(i, "this ) closes nothing")
+        ELSIF IsLetter(Peek(i)) & Is(NameEnd(i), "_") THEN Refuse(NameEnd(i), "the name of a rule has only letters and digits")
+        ELSIF IsLetter(Peek(i)) THEN Refuse(i, "a rule begins with its name and <-")
+        ELSE Refuse(i, "this has no meaning here") END
+      ELSIF rules = MostRules THEN Full(i, "this grammar has too many rules")
+      ELSE
+        start := i; end := NameEnd(i); k := 0;
+        WHILE k < rules DO
+          IF (rule[k].count = end - i) & SameName(rule[k].at, i, end - i) THEN
+            Refuse(i, "there is already a rule " + Name(i, end - i))
+          END;
+          INC(k)
+        END;
+        rule[rules].at := i; rule[rules].count := end - i; INC(rules);
+        i := After(end) + 2; body := ReadChoice(0); rule[rules - 1].body := body; i := After(i); ReadArrows(rules - 1)
+      END
+    END
+  END ReadRules;
+
+  (* ---- Checking ---- *)
+
+  PROCEDURE Resolve;
+  VAR k, m: INTEGER;
+  BEGIN
+    FOR k := 1 TO items DO
+      IF (item[k].kind = RefItem) & (status = Ok) THEN
+        m := 0;
+        WHILE (m < rules) & ~((rule[m].count = item[k].y) & SameName(rule[m].at, item[k].x, item[k].y)) DO INC(m) END;
+        IF m = rules THEN Refuse(item[k].at, "there is no rule " + Name(item[k].x, item[k].y)) ELSE item[k].x := m END
+      END
+    END
+  END Resolve;
+
+  (* Which items can match nothing, and which can never fail. An item comes after those inside it. *)
+  PROCEDURE Judge;
+  VAR k, m: INTEGER; empty, sure, changed: BOOLEAN;
+  BEGIN
+    REPEAT
+      changed := FALSE;
+      FOR k := 1 TO items DO
+        empty := FALSE; sure := FALSE; m := item[k].first;
+        CASE item[k].kind OF
+          Any, Set, Lit:
+        | RefItem: m := rule[item[k].x].body; empty := item[m].empty; sure := item[m].sure
+        | CatItem:
+            empty := TRUE; sure := TRUE;
+            WHILE m # 0 DO empty := empty & item[m].empty; sure := sure & item[m].sure; m := item[m].next END
+        | AltItem: WHILE m # 0 DO empty := empty OR item[m].empty; sure := sure OR item[m].sure; m := item[m].next END
+        | StarItem, OptItem: empty := TRUE; sure := TRUE
+        | PlusItem, KeepItem: empty := item[m].empty; sure := item[m].sure
+        | AndItem: empty := TRUE; sure := item[m].sure
+        | NotItem: empty := TRUE
+        END;
+        IF (empty # item[k].empty) OR (sure # item[k].sure) THEN changed := TRUE; item[k].empty := empty; item[k].sure := sure END
+      END
+    UNTIL ~changed
+  END Judge;
+
+  (* A rule may not come back to itself before a character is taken. *)
+  PROCEDURE CheckRecursion;
+  VAR edge: ARRAY MostItems + 1 OF INTEGER; edges, r, at, to, k: INTEGER;
+
+    (* The rules that can begin where this item begins. *)
+    PROCEDURE Walk(k: INTEGER);
+    VAR m: INTEGER; on: BOOLEAN;
+    BEGIN
+      IF item[k].kind = RefItem THEN edge[edges] := k; INC(edges)
+      ELSE
+        m := item[k].first; on := TRUE;
+        WHILE on & (m # 0) DO
+          Walk(m);
+          IF (item[k].kind = CatItem) & ~item[m].empty THEN on := FALSE END;
+          IF item[k].kind IN {CatItem, AltItem} THEN m := item[m].next ELSE m := 0 END
+        END
+      END
+    END Walk;
+
+    PROCEDURE Blame(k, rule0: INTEGER);
+    VAR name, through: STRING; m: INTEGER;
+    BEGIN
+      name := Name(rule[rule0].at, rule[rule0].count); m := item[k].rule;
+      WHILE m # rule0 DO through := Name(rule[m].at, rule[m].count) + ", " + through; m := rule[m].by END;
+      IF through # "" THEN through := " through " + Slice(through, 0, LEN(through) - 2) END;
+      Refuse(item[k].at, "the rule " + name + " begins with itself" + through
+             + ", so it would never end. Write a repetition, such as Sum <- Term ('+' Term)*")
+    END Blame;
+
+  BEGIN
+    FOR r := 0 TO rules - 1 DO rule[r].edges := edges; Walk(rule[r].body) END;
+    edge[edges] := 0;
+    FOR r := 0 TO rules - 1 DO
+      (* Depth first without recursion: state is 0 new, 1 open, 2 done, and `edges` moves on. *)
+      IF (rule[r].state = 0) & (status = Ok) THEN
+        at := r; rule[r].state := 1; rule[r].by := -1;
+        WHILE (at >= 0) & (status = Ok) DO
+          k := edge[rule[at].edges];
+          IF (k # 0) & (item[k].rule = at) THEN
+            INC(rule[at].edges); to := item[k].x;
+            IF rule[to].state = 1 THEN Blame(k, to)
+            ELSIF rule[to].state = 0 THEN rule[to].state := 1; rule[to].by := at; at := to END
+          ELSE rule[at].state := 2; at := rule[at].by END
+        END
+      END
+    END
+  END CheckRecursion;
+
+  PROCEDURE CheckLoops;
+  VAR k: INTEGER;
+  BEGIN
+    FOR k := 1 TO items DO
+      IF (item[k].kind IN {StarItem, PlusItem}) & item[item[k].first].empty THEN
+        Refuse(item[k].at, "what is repeated here can match nothing, so it would never end")
+      ELSIF (item[k].kind = NotItem) & item[item[k].first].sure THEN
+        Refuse(item[k].at, "what follows ! never fails, so this never matches")
+      END
+    END
+  END CheckLoops;
+
+  PROCEDURE GivesNode(r: INTEGER): BOOLEAN;
+  RETURN (r = 0) OR (source[rule[r].at] <= "Z") OR (rule[r].arrow[0] # 0) END GivesNode;
+
+  (* `name:Rule*` would keep one text, although several values are meant. *)
+  PROCEDURE CheckKept;
+  VAR k, m: INTEGER;
+  BEGIN
+    FOR k := 0 TO captures - 1 DO
+      m := item[kept[k]].first;
+      IF item[m].kind IN {StarItem, PlusItem} THEN
+        m := item[m].first;
+        IF (item[m].kind = RefItem) & GivesNode(item[m].x) THEN
+          Refuse(item[kept[k]].at, "write (name:Rule)* to keep each one")
+        END
+      END
+    END
+  END CheckKept;
+
+  (* b is never reached after a. Found only if a never fails, or b begins with a text that a, one text, set or `.`, takes. `.` also takes a set. *)
+  PROCEDURE Hides(a, b: INTEGER): BOOLEAN;
+  VAR hides: BOOLEAN; k, at, count, other, otherCount: INTEGER;
+  BEGIN
+    WHILE item[b].kind IN {CatItem, PlusItem, KeepItem} DO b := item[b].first END;   (* how b must begin *)
+    WHILE item[a].kind = KeepItem DO a := item[a].first END;
+    IF item[a].sure THEN hides := TRUE
+    ELSIF item[a].kind = Any THEN hides := item[b].kind <= Lit
+    ELSIF (item[a].kind <= Lit) & (item[b].kind = Lit) THEN
+      at := Number(parts, PartBytes * item[a].x, 4); count := Number(parts, PartBytes * item[a].x + 4, 4);
+      other := Number(parts, PartBytes * item[b].x, 4); otherCount := Number(parts, PartBytes * item[b].x + 4, 4);
+      IF item[a].kind = Set THEN
+        WHILE (k < count) & ~hides DO
+          hides := (letters[at + k] <= letters[other]) & (letters[other] <= letters[at + k + 1]); k := k + 2
+        END
+      ELSIF count <= otherCount THEN
+        WHILE (k < count) & (letters[at + k] = letters[other + k]) DO INC(k) END;
+        hides := k = count
+      END
+    END
+  RETURN hides END Hides;
+
+  (* Where an item begins. A repetition is noted at its sign, for the check of loops. *)
+  PROCEDURE StartOf(k: INTEGER): INTEGER;
+  BEGIN WHILE item[k].kind IN {StarItem, PlusItem, OptItem} DO k := item[k].first END
+  RETURN item[k].at END StartOf;
+
+  PROCEDURE CheckChoices;
+  VAR k, a, b: INTEGER;
+  BEGIN
+    FOR k := 1 TO items DO
+      IF (item[k].kind = AltItem) & (status = Ok) THEN
+        b := item[item[k].first].next;
+        WHILE (b # 0) & (status = Ok) DO
+          a := item[k].first;
+          WHILE a # b DO
+            IF Hides(a, b) THEN
+              IF item[a].sure THEN Refuse(StartOf(b), "this choice is never reached, because one before it never fails")
+              ELSE Refuse(StartOf(b), "this choice is never reached, because one before it already takes its beginning") END
+            END;
+            a := item[a].next
+          END;
+          b := item[b].next
+        END
+      END
+    END
+  END CheckChoices;
+
+  PROCEDURE CheckUse;
+  VAR k: INTEGER; changed: BOOLEAN;
+  BEGIN
+    rule[0].used := TRUE;
+    REPEAT
+      changed := FALSE;
+      FOR k := 1 TO items DO
+        IF (item[k].kind = RefItem) & rule[item[k].rule].used & ~rule[item[k].x].used THEN rule[item[k].x].used := TRUE; changed := TRUE END
+      END
+    UNTIL ~changed;
+    FOR k := 0 TO rules - 1 DO
+      IF ~rule[k].used THEN
+        Refuse(rule[k].at, "the rule " + Name(rule[k].at, rule[k].count) + " is never used. Put # before it to keep it for later")
+      END
+    END
+  END CheckUse;
+
+  PROCEDURE FindShown;
+  VAR k: INTEGER; changed: BOOLEAN;
+  BEGIN
+    FOR k := 0 TO rules - 1 DO rule[k].shows := GivesNode(k) END;
+    FOR k := 0 TO captures - 1 DO rule[item[kept[k]].rule].shows := TRUE END;
+    REPEAT
+      changed := FALSE;
+      FOR k := 1 TO items DO
+        IF (item[k].kind = RefItem) & rule[item[k].x].shows & ~rule[item[k].rule].shows THEN
+          rule[item[k].rule].shows := TRUE; changed := TRUE
+        END
+      END
+    UNTIL ~changed
+  END FindShown;
+
+  (* ---- Writing ---- *)
+
+  PROCEDURE Put(code, x, y: INTEGER): INTEGER;
+  BEGIN op[n] := code; cx[n] := x; cy[n] := y; INC(n)
+  RETURN n - 1 END Put;
+
+  PROCEDURE Emit(k: INTEGER);
+  VAR a, m, ends, done: INTEGER;
+  BEGIN
+    m := item[k].first;
+    CASE item[k].kind OF
+      Any: a := Put(Any, 0, 0)
+    | Set: a := Put(Set, item[k].x, 0)
+    | Lit: a := Put(Lit, item[k].x, 0)
+    | RefItem: a := Put(Call, 0, item[k].x)
+    | KeepItem:   (* a rule of its own, after the others *)
+        a := 0; WHILE kept[a] # k DO INC(a) END;
+        a := Put(Call, 0, rules + a)
+    | CatItem: WHILE m # 0 DO Emit(m); m := item[m].next END
+    | AltItem:
+        ends := -1;   (* a chain of the commits that jump to the end *)
+        WHILE item[m].next # 0 DO
+          a := Put(Choice, 0, 0); Emit(m); ends := Put(Commit, ends, 0); cx[a] := n; m := item[m].next
+        END;
+        Emit(m);
+        WHILE ends >= 0 DO done := cx[ends]; cx[ends] := n; ends := done END
+    | StarItem: a := Put(Choice, 0, 0); Emit(m); done := Put(Again, a + 1, n + 1); cx[a] := n
+    | PlusItem: a := Put(Choice, 0, 0); Emit(m); done := Put(Again, a + 1, n + 2); cx[a] := Put(Fail, 0, 0)
+    | OptItem: a := Put(Choice, 0, 0); Emit(m); done := Put(Commit, n + 1, 0); cx[a] := n
+    | AndItem: a := Put(Choice, 0, 0); Emit(m); done := Put(Back, n + 2, 0); cx[a] := Put(Fail, 0, 0)
+    | NotItem: a := Put(Not, 0, 0); Emit(m); done := Put(NotDone, ORD(item[m].kind = Any), 0); cx[a] := n
+    END
+  END Emit;
+
+  PROCEDURE Publish;
+  VAR k, a, flags: INTEGER; keptStart: ARRAY MostCaptures OF INTEGER; code: ARRAY InstrBytes OF BYTE; entry: ARRAY RuleBytes OF BYTE;
+  BEGIN
+    a := Put(Call, 0, 0); a := Put(End, 0, 0);
+    FOR k := 0 TO rules - 1 DO rule[k].start := n; Emit(rule[k].body); a := Put(Return, 0, 0) END;
+    FOR k := 0 TO captures - 1 DO keptStart[k] := n; Emit(item[kept[k]].first); a := Put(Return, 0, 0) END;
+    FOR k := 0 TO n - 1 DO
+      IF op[k] = Call THEN IF cy[k] < rules THEN cx[k] := rule[cy[k]].start ELSE cx[k] := keptStart[cy[k] - rules] END END;
+      PutNumber(code, 0, 1, op[k]); PutNumber(code, 1, 3, cy[k]); PutNumber(code, 4, 4, cx[k]);
+      g.code := TakeBytes(g.code) + BYTES(code)
+    END;
+    FOR k := 0 TO rules - 1 DO
+      flags := 0;
+      IF GivesNode(k) THEN flags := Visible
+      ELSIF item[rule[k].body].empty & ~rule[k].shows THEN flags := Filler END;
+      PutNumber(entry, 0, 4, LEN(letters)); PutNumber(entry, 4, 4, rule[k].count); entry[8] := flags;
+      entry[9] := rule[k].arrow[0]; entry[10] := rule[k].arrow[1];
+      Append(letters, source, rule[k].at, rule[k].count);
+      g.rules := TakeBytes(g.rules) + BYTES(entry)
+    END;
+    entry[8] := Kept; entry[9] := 0; entry[10] := 0;
+    FOR k := 0 TO captures - 1 DO
+      a := kept[k]; PutNumber(entry, 0, 4, LEN(letters)); PutNumber(entry, 4, 4, item[a].y);
+      Append(letters, source, item[a].x, item[a].y); g.rules := TakeBytes(g.rules) + BYTES(entry)
+    END;
+    FOR k := 1 TO arrowCount DO g.arrows := g.arrows + arrows[k] + "\n" END;
+    g.parts := parts; g.letters := letters
+  END Publish;
+
+BEGIN
+  status := Ok; at := -1;
+  IF LEN(source) > MostGrammar THEN Full(0, "this grammar is too long")
+  ELSE ReadRules END;
+  IF status = Ok THEN Resolve END;
+  IF status = Ok THEN Judge; CheckRecursion END;
+  IF status = Ok THEN CheckLoops; CheckKept END;
+  IF status = Ok THEN CheckChoices END;
+  IF status = Ok THEN CheckUse END;
+  IF status = Ok THEN FindShown; Publish END
+RETURN status END ReadGrammar;
+
+(** Compile a grammar. `Ok`, or `BadGrammar` or `TooLarge`, with the number of characters before the mistake in `at`. `grammar` changes
+    only if all is well. *)
+PROCEDURE Compile*(source: STRING; VAR grammar: Grammar; VAR at: INTEGER): INTEGER;
+VAR fresh: Grammar; why: STRING; status: INTEGER;
+BEGIN
+  status := ReadGrammar(source, fresh, at, why);
+  IF status = Ok THEN grammar := fresh END
+RETURN status END Compile;
+
+(** What is wrong with a grammar, such as `2:9: there is no rule Digt`, with line and column from 1. Empty if all is well. *)
+PROCEDURE Explain*(source: STRING): STRING;
+VAR fresh: Grammar; why: STRING; at, line, column: INTEGER;
+BEGIN
+  IF ReadGrammar(source, fresh, at, why) # Ok THEN Locate(source, at, line, column); why := Decimal(line) + ":" + Decimal(column) + ": " + why END
+RETURN why END Explain;
+
+END Peg.

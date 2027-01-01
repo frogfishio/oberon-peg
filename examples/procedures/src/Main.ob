@@ -1,0 +1,44 @@
+MODULE Main;
+(* The same lines, with a procedure for the rule. It refuses a name that is there twice. *)
+IMPORT Console := IO.Console, Peg, Settings;
+
+CONST
+  Format = """
+    File <- Line*
+    Line <- name:[a-z]+ ' = ' value:[^\n]* '\n'   -> Add
+    """::raw;
+
+TYPE Import = RECORD (Peg.State) all: Settings.List END;
+
+PROCEDURE Add(VAR s: Peg.State; VAR m: Peg.Match);
+VAR x, old: Settings.Item; i: INTEGER;
+BEGIN
+  Peg.GetText(m, "name", x.name); Peg.GetText(m, "value", x.value);
+  CASE s OF Import:
+    FOR i := 0 TO Settings.Count(s.all) - 1 DO
+      Settings.Get(s.all, i, old); IF old.name = x.name THEN Peg.Refuse(m, "name", x.name + " is here twice") END
+    END;
+    IF Peg.Good(m) & ~Settings.Append(s.all, x) THEN Peg.Refuse(m, "", "no memory") END
+  END
+END Add;
+
+PROCEDURE Show(text: STRING);
+VAR r: Peg.Reader; s: Import; x: Settings.Item; problem: STRING; i, ignored: INTEGER;
+BEGIN
+  Peg.Prepare(r, Format); Peg.On(r, "Add", Add);
+  DEFER Settings.Close(s.all);
+  IF Peg.Read(r, text, s, problem) THEN
+    FOR i := 0 TO Settings.Count(s.all) - 1 DO
+      Settings.Get(s.all, i, x); ignored := Console.PrintLine(x.name + " is " + x.value)
+    END
+  ELSE ignored := Console.PrintLine(problem) END
+END Show;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Show("host = localhost\nport = 8080\n");
+  Show("host = localhost\nport: 8080\n");
+  Show("port = 8080\nport = 9090\n")
+RETURN 0 END main;
+
+END Main.

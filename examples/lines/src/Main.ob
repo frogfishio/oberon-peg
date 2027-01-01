@@ -1,0 +1,47 @@
+MODULE Main;
+(* Reads lines such as `port = 8080` into a list of records. *)
+IMPORT Console := IO.Console, Peg, Settings;
+
+CONST
+  Format = """
+    File  <- Line*
+    Line  <- Name ' = ' Value '\n'
+    Name  <- [a-z]+
+    Value <- [^\n]*
+    """::raw;
+
+PROCEDURE Load(text: STRING; VAR all: Settings.List; VAR problem: STRING): BOOLEAN;
+VAR g: Peg.Grammar; t: Peg.Tree; x: Settings.Item; at, line: INTEGER;
+BEGIN
+  problem := "";
+  IF Peg.Compile(Format, g, at) # Peg.Ok THEN problem := "the grammar, " + Peg.Explain(Format)
+  ELSIF ~Peg.Parse(g, text, t) THEN problem := Peg.Problem(t)
+  ELSE
+    line := Peg.First(t, Peg.Root);
+    WHILE line # Peg.None DO
+      x.name := Peg.Text(t, Peg.Find(t, line, "Name"));
+      x.value := Peg.Text(t, Peg.Find(t, line, "Value"));
+      IF ~Settings.Append(all, x) THEN problem := "no memory" END;
+      line := Peg.Next(t, line)
+    END
+  END
+RETURN problem = "" END Load;
+
+PROCEDURE Show(text: STRING);
+VAR all: Settings.List; x: Settings.Item; problem: STRING; i, ignored: INTEGER;
+BEGIN
+  DEFER Settings.Close(all);
+  IF Load(text, all, problem) THEN
+    FOR i := 0 TO Settings.Count(all) - 1 DO
+      Settings.Get(all, i, x); ignored := Console.PrintLine(x.name + " is " + x.value)
+    END
+  ELSE ignored := Console.PrintLine(problem) END
+END Show;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Show("host = localhost\nport = 8080\n");
+  Show("host = localhost\nport: 8080\n")
+RETURN 0 END main;
+
+END Main.

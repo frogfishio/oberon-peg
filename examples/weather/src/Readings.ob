@@ -1,0 +1,9 @@
+@hint(derive; provider=Collections.List)
+MODULE Readings;
+TYPE Item* = RECORD
+  day*: STRING; minute*: INTEGER;
+  temp*: REAL;
+  humidity*: INTEGER; noHumidity*: BOOLEAN;    (* the station writes -- when its sensor is wet *)
+  wind*: STRING; speed*: INTEGER
+END;
+END Readings.

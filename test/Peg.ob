@@ -1,0 +1,109 @@
+(* The matcher, the tree and the limits. *)
+MODULE PegTest;
+IMPORT Check, Grammars, Out, Peg;
+
+PROCEDURE TestMatching*;
+BEGIN
+  Check.Gives("A <- 'a' 'b'? 'c'", "abc", "A'abc'"); Check.Gives("A <- 'a' 'b'? 'c'", "ac", "A'ac'");
+  Check.Gives("A <- B+ C*\nB <- 'b'\nC <- 'c'", "bbc", "A(B'b' B'b' C'c')"); Check.Gives("A <- B+\nB <- 'b'", "", "1:1: expected B");
+  Check.Gives("A <- &B 'b' C\nB <- 'b'\nC <- 'c'", "bc", "A(C'c')");      (* what & finds leaves no node *)
+  Check.Gives("A <- B C / B D\nB <- 'b'\nC <- 'c'\nD <- 'd'", "bd", "A(B'b' D'd')");   (* a failed choice leaves none *)
+  Check.Gives("A <- (B 'x')* B 'y'\nB <- 'b'", "bxby", "A(B'b' B'b')");
+  Check.Gives("A <- 'a'* 'a'", "aaa", "1:4: expected \"a\"");               (* a repeat gives nothing back *)
+  Check.Gives("A <- X / Y\nX <- [a-z]+\nY <- [a-z] 'b'", "ab", "A(X'ab')");             (* the first choice wins, where both match *)
+  Check.Gives("A <- ('a' / 'ba' / 'b'+) 'c'", "bac", "A'bac'");
+  Check.Gives("A <- (!'*/' .)* '*/'", "a*b*/", "A'a*b*/'");
+  Check.Gives("a <- b B\nb <- 'b'\nB <- 'c'", "bc", "a(B'c')");               (* the first rule always gives the root *)
+  Check.Gives("A <- [-+] [a-] [\\]\\^x]", "+-]", "A'+-]'"); Check.Gives("A <- [^a-c\\n]", "b", "1:1: expected [^a-c\\n]");
+  Check.Gives("A <- 'x' [^a-c]", "x\u{10FFFF}", "A'x\u{10FFFF}'"); Check.Gives("A <- [c-ea-bf-f]+", "abcdef", "A'abcdef'");
+  Check.Gives("A <- '\\u{20AC}\\t\\\\\\''", "\u{20AC}\t\\'", "A'\u{20AC}\t\\''");
+  Check.Gives("A <- 'a\\0b'", "a\0b", "A'a\0b'");
+  Check.Gives("A # one\n <- # two\n 'a' # three\n\n / 'b'", "b", "A'b'");
+  Check.Gives("A <- 'a' !'b' .", "ab", "1:2: unexpected \"b\""); Check.Gives("A <- 'a' !.", "ab", "1:2: expected the end");
+  Check.Gives("A <- 'a' .", "a", "1:2: expected any character");
+  (* a^n b^n c^n, which no context-free grammar describes *)
+  Check.Gives("S <- &(x 'c') 'a'+ y\nx <- 'a' x? 'b'\ny <- 'b' y? 'c'", "aabbcc", "S'aabbcc'");
+  Check.Gives("S <- &(x 'c') 'a'+ y\nx <- 'a' x? 'b'\ny <- 'b' y? 'c'", "aabbc", "1:6: expected \"c\"")
+END TestMatching;
+
+(* What stands in a message at the first character. The start of the grammar does not stand for its contents, any other rule does. *)
+PROCEDURE TestFirst*;
+CONST Lines = "File <- Line*\nLine <- Name ' = ' Value '\\n'\nName <- [a-z]+\nValue <- [^\\n]*";
+BEGIN
+  Check.Gives(Lines, "Host = localhost\n", "1:1: expected Line or the end");
+  Check.Gives(Lines, "host = localhost\nPort = 80\n", "2:1: expected Line or the end");
+  Check.Gives("Line <- name:[a-z]+ '='", "A=", "1:1: expected [a-z]"); Check.Gives("A <- !'b' .", "b", "1:1: unexpected \"b\"");
+  Check.Gives("Sum <- Number / '(' Sum ')'\nNumber <- [0-9]+", "(", "1:2: expected Sum")   (* the same rule, not at the start *)
+END TestFirst;
+
+(* No control character gets from the text into a message, also not the second set of them, which some terminals obey. *)
+PROCEDURE TestControl*;
+BEGIN
+  Check.Gives("A <- 'x' !'\u{9B}' .", "x\u{9B}31m", "1:2: unexpected \"\\u{9B}\"");
+  Check.Gives("A <- !'\u{80}' .", "\u{80}", "1:1: unexpected \"\\u{80}\""); Check.Gives("A <- !'\u{9F}' .", "\u{9F}", "1:1: unexpected \"\\u{9F}\"");
+  Check.Gives("A <- !'\u{7F}' .", "\u{7F}", "1:1: unexpected \"\\u{7F}\""); Check.Gives("A <- !'\u{A0}' .", "\u{A0}", "1:1: unexpected \"\u{A0}\"")
+END TestControl;
+
+(* Reading the inside again for each second choice doubles the work with every parenthesis. The parse must stop. *)
+PROCEDURE TestWork*;
+VAR bad, good: Peg.Grammar; t: Peg.Tree;
+BEGIN
+  Check.Compiled("A <- '(' A ')' 'x' / '(' A ')' 'y' / 'a'", bad);
+  Check.Compiled("A <- '(' A ')' ('x' / 'y') / 'a'", good);
+  ASSERT(Peg.Parse(bad, Check.Times("(", 5) + "a" + Check.Times(")y", 5), t));
+  ASSERT(~Peg.Parse(bad, Check.Times("(", 60) + "a" + Check.Times(")y", 60), t)); ASSERT(Peg.Status(t) = Peg.TooMuchWork);
+  ASSERT(Peg.Parse(good, Check.Times("(", 60) + "a" + Check.Times(")y", 60), t));
+  ASSERT(~Peg.ParseWithin(good, "((a)x)y", 10, 100, t)); ASSERT(Peg.Status(t) = Peg.TooMuchWork)
+END TestWork;
+
+(* A text from a stranger cannot overflow the stack. *)
+PROCEDURE TestDepth*;
+VAR g: Peg.Grammar; t: Peg.Tree;
+BEGIN
+  Check.Compiled(Grammars.Json, g);
+  ASSERT(Peg.Parse(g, Check.Times("[", 2000) + Check.Times("]", 2000), t));
+  Check.Equal(LEN(Check.Shown(t, Peg.Root)), 28008, "a walk through 4,000 nested nodes");
+  ASSERT(~Peg.Parse(g, Check.Times("[", 100000), t)); ASSERT(Peg.Status(t) = Peg.TooDeep);
+  Check.Same(Peg.Problem(t), "1:2048: nested too deeply", "depth");
+  Check.Compiled("A <- '(' A ')' / 'a'", g);
+  ASSERT(Peg.ParseWithin(g, "((a))", 1000, 3, t)); ASSERT(~Peg.ParseWithin(g, "(((a)))", 1000, 3, t));
+  ASSERT(Peg.Status(t) = Peg.TooDeep);
+  ASSERT(Peg.ParseWithin(g, Check.Times("(", 60000) + "a" + Check.Times(")", 60000), 10000000, 65535, t));
+  Check.Equal(Peg.Size(t), 60001, "nodes");
+  (* No number switches the limit off. Before this was so, a node 65,536 rules deep looked like one of the root. *)
+  ASSERT(~Peg.ParseWithin(g, "a", 1000, 0, t)); ASSERT(Peg.Status(t) = Peg.TooDeep);
+  ASSERT(~Peg.ParseWithin(g, "a", 1000, -1, t)); ASSERT(Peg.Status(t) = Peg.TooDeep);
+  ASSERT(~Peg.ParseWithin(g, Check.Times("(", 65535) + "a" + Check.Times(")", 65535), 10000000, 70000, t)); ASSERT(Peg.Status(t) = Peg.TooDeep)
+END TestDepth;
+
+(* A long text, more nodes than one block, and a tree that is copied and outlives its variable. *)
+PROCEDURE TestLong*;
+VAR g: Peg.Grammar; t, copy: Peg.Tree; s: STRING; n, count, x: INTEGER;
+BEGIN
+  Check.Compiled("List <- Number (',' Number)*\nNumber <- [0-9]+", g);
+  s := "0"; FOR n := 1 TO 20000 DO s := s + "," + Out.IntText(n) END;
+  ASSERT(Peg.Parse(g, s, t)); copy := t; ASSERT(~Peg.Parse(g, "x", t)); Check.Equal(Peg.Size(t), 0, "a failed tree");
+  n := Peg.First(copy, Peg.Root);
+  WHILE n # Peg.None DO ASSERT(Peg.Int(copy, n, x) & (x = count)); INC(count); n := Peg.Next(copy, n) END;
+  Check.Equal(count, 20001, "numbers")
+END TestLong;
+
+PROCEDURE TestInt*;
+VAR g: Peg.Grammar; t: Peg.Tree;
+
+  PROCEDURE Is(text: STRING; ok: BOOLEAN; want: INTEGER);
+  VAR x: INTEGER;
+  BEGIN
+    ASSERT(Peg.Parse(g, text, t)); ASSERT(Peg.Int(t, Peg.Root, x) = ok);
+    IF ok THEN Check.Equal(x, want, text) END
+  END Is;
+
+BEGIN
+  Check.Compiled("A <- .*", g);
+  Is("0", TRUE, 0); Is("-007", TRUE, -7); Is("+12", TRUE, 12); Is("", FALSE, 0); Is("-", FALSE, 0); Is("1a", FALSE, 0);
+  Is("9223372036854775807", TRUE, 9223372036854775807); Is("9223372036854775808", FALSE, 0);
+  Is("-9223372036854775808", TRUE, -9223372036854775807 - 1); Is("-9223372036854775809", FALSE, 0);
+  Is("99999999999999999999", FALSE, 0)
+END TestInt;
+
+END PegTest.

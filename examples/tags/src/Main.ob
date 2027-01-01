@@ -1,0 +1,39 @@
+MODULE Main;
+(* Entries with any number of tags. A rule of its own takes each tag. *)
+IMPORT Console := IO.Console, Peg;
+
+CONST
+  Format = """
+    Book  <- Entry*
+    Entry <- day:[0-9\-]+ ' ' name:[A-Za-z]+ Tag* '\n'   -> AddEntry
+    Tag   <- ' #' word:[a-z]+                            -> AddTag
+    """::raw;
+
+TYPE Book = RECORD (Peg.State) tags, shown: STRING END;
+
+PROCEDURE AddTag(VAR s: Peg.State; VAR m: Peg.Match);
+VAR word: STRING;
+BEGIN
+  Peg.GetText(m, "word", word);
+  CASE s OF Book: s.tags := s.tags + " " + word END
+END AddTag;
+
+PROCEDURE AddEntry(VAR s: Peg.State; VAR m: Peg.Match);
+VAR day, name: STRING;
+BEGIN
+  Peg.GetText(m, "day", day); Peg.GetText(m, "name", name);
+  CASE s OF Book:
+    s.shown := s.shown + day + " " + name + ":" + s.tags + "\n";
+    s.tags := ""   (* otherwise the next entry has them too *)
+  END
+END AddEntry;
+
+PROCEDURE main(): INTEGER;
+VAR r: Peg.Reader; s: Book; problem: STRING; ignored: INTEGER;
+BEGIN
+  Peg.Prepare(r, Format); Peg.On(r, "AddEntry", AddEntry); Peg.On(r, "AddTag", AddTag);
+  IF Peg.Read(r, "2026-12-30 Rent #home #fixed\n2026-12-31 Coffee\n", s, problem) THEN ignored := Console.Print(s.shown)
+  ELSE ignored := Console.PrintLine(problem) END
+RETURN 0 END main;
+
+END Main.

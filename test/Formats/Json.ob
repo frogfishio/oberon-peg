@@ -1,0 +1,186 @@
+MODULE Formats.JsonTest;
+IMPORT Check, Grammars, Peg;
+
+(* A second, hand-written judge: whether the text is JSON. It shares nothing with the grammar. *)
+PROCEDURE IsJson(s: STRING): BOOLEAN;
+VAR i: INTEGER; ok: BOOLEAN;
+
+  PROCEDURE Here(c: CHAR): BOOLEAN;
+  VAR here: BOOLEAN;
+  BEGIN IF i < LEN(s) THEN here := s[i] = c END
+  RETURN here END Here;
+
+  PROCEDURE Took(c: CHAR): BOOLEAN;
+  VAR took: BOOLEAN;
+  BEGIN took := Here(c); IF took THEN INC(i) END
+  RETURN took END Took;
+
+  PROCEDURE Space;
+  BEGIN WHILE Here(" ") OR Here("\t") OR Here("\n") OR Here("\r") DO INC(i) END
+  END Space;
+
+  PROCEDURE Digits;
+  VAR start: INTEGER;
+  BEGIN
+    start := i; WHILE (i < LEN(s)) & (s[i] >= "0") & (s[i] <= "9") DO INC(i) END;
+    IF i = start THEN ok := FALSE END
+  END Digits;
+
+  PROCEDURE Word(w: STRING);
+  VAR k: INTEGER;
+  BEGIN FOR k := 0 TO LEN(w) - 1 DO IF ~Took(w[k]) THEN ok := FALSE END END
+  END Word;
+
+  PROCEDURE Quoted;
+  VAR k: INTEGER; c: CHAR;
+  BEGIN
+    IF ~Took("\"") THEN ok := FALSE END;
+    WHILE ok & ~Here("\"") DO
+      IF i = LEN(s) THEN ok := FALSE
+      ELSE
+        c := s[i]; INC(i);
+        IF c < " " THEN ok := FALSE
+        ELSIF c = "\\" THEN
+          IF i = LEN(s) THEN ok := FALSE
+          ELSE
+            c := s[i]; INC(i);
+            IF c = "u" THEN
+              FOR k := 1 TO 4 DO
+                IF i = LEN(s) THEN ok := FALSE
+                ELSE
+                  c := s[i]; INC(i);
+                  IF ~((c >= "0") & (c <= "9") OR (c >= "a") & (c <= "f") OR (c >= "A") & (c <= "F")) THEN ok := FALSE END
+                END
+              END
+            ELSIF ~((c = "\"") OR (c = "\\") OR (c = "/") OR (c = "b") OR (c = "f") OR (c = "n") OR (c = "r") OR (c = "t")) THEN
+              ok := FALSE
+            END
+          END
+        END
+      END
+    END;
+    INC(i)
+  END Quoted;
+
+  PROCEDURE Value;
+  VAR on: BOOLEAN;
+  BEGIN
+    Space;
+    IF Took("{") THEN
+      Space;
+      IF ~Took("}") THEN
+        on := TRUE;
+        WHILE on & ok DO Space; Quoted; Space; IF ~Took(":") THEN ok := FALSE END; IF ok THEN Value END; on := Took(",") END;
+        IF ~Took("}") THEN ok := FALSE END
+      END
+    ELSIF Took("[") THEN
+      Space;
+      IF ~Took("]") THEN
+        on := TRUE; WHILE on & ok DO Value; on := Took(",") END;
+        IF ~Took("]") THEN ok := FALSE END
+      END
+    ELSIF Here("\"") THEN Quoted
+    ELSIF Here("t") THEN Word("true") ELSIF Here("f") THEN Word("false") ELSIF Here("n") THEN Word("null")
+    ELSE
+      IF Took("-") THEN END;
+      IF ~Took("0") THEN Digits END;
+      IF Took(".") THEN Digits END;
+      IF Took("e") OR Took("E") THEN IF Took("-") OR Took("+") THEN END; Digits END
+    END;
+    Space
+  END Value;
+
+BEGIN ok := TRUE; Value
+RETURN ok & (i = LEN(s)) END IsJson;
+
+PROCEDURE TestTrees*;
+VAR g: Peg.Grammar;
+BEGIN
+  Check.Compiled(Grammars.Json, g);
+  Check.Same(Check.Result(g, "null"), "Json(Value(Null'null'))", "null");
+  Check.Same(Check.Result(g, " [ ] "), "Json(Value(Array'[ ]'))", "empty array");
+  Check.Same(Check.Result(g, "[1, -2.5e+3]"), "Json(Value(Array(Value(Number'1') Value(Number'-2.5e+3'))))", "numbers");
+  Check.Same(Check.Result(g, "{\"a\\n\": {\"\": true}}"),
+             "Json(Value(Object(Member(String(Plain'a' Escape'\\n') Value(Object(Member(String'\"\"' Value(True'true'))))))))",
+             "objects");
+  Check.Same(Check.Result(g, "\"\u{1F600}\u{20AC}\""), "Json(Value(String(Plain'\u{1F600}\u{20AC}')))", "Unicode")
+END TestTrees;
+
+PROCEDURE TestProblems*;
+VAR g: Peg.Grammar;
+BEGIN
+  Check.Compiled(Grammars.Json, g);
+  Check.Same(Check.Result(g, ""), "1:1: expected Value", "nothing");
+  Check.Same(Check.Result(g, "{\"a\" 1}"), "1:6: expected \":\"", "colon");
+  Check.Same(Check.Result(g, "[true, null"), "1:12: expected \",\" or \"]\"", "open array");
+  Check.Same(Check.Result(g, "[1, ]"), "1:5: expected Value", "comma at the end");
+  Check.Same(Check.Result(g, "[1,\n 2,\n x]"), "3:2: expected Value", "line 3");
+  Check.Same(Check.Result(g, "[tru]"), "1:2: expected Value or \"]\"", "word");
+  Check.Same(Check.Result(g, "{a: 1}"), "1:2: expected Member or \"}\"", "no quotes");
+  Check.Same(Check.Result(g, "1 2"), "1:3: expected the end", "two values");
+  Check.Same(Check.Result(g, "\"a"), "1:3: expected [^\"\\\\\\u{0}-\\u{1F}], Plain, Escape or '\"'", "open string");
+  Check.Same(Check.Result(g, "\"\\x\""), "1:3: expected [\"\\\\/bfnrt] or \"u\"", "escape")
+END TestProblems;
+
+PROCEDURE Part(s: STRING; from, to: INTEGER): STRING;
+VAR r: STRING; i: INTEGER;
+BEGIN FOR i := from TO to - 1 DO r := r + STR(s[i]) END
+RETURN r END Part;
+
+(* Random texts, most of them nearly right. Both judges must agree. *)
+PROCEDURE TestRandom*;
+CONST Letters = "{}[]:,\"\\ \n0123456789-+.eEtrufalsn/bxA\t\u{1}\u{E9}";
+VAR g: Peg.Grammar; t: Peg.Tree; seed, k, m, at, right, wrong: INTEGER; s, changed: STRING; ok: BOOLEAN;
+
+  PROCEDURE Space;
+  BEGIN IF Check.Random(seed, 4) = 0 THEN s := s + " " ELSIF Check.Random(seed, 9) = 0 THEN s := s + "\n\t" END
+  END Space;
+
+  PROCEDURE Quoted;
+  VAR k, c: INTEGER;
+  BEGIN
+    s := s + "\"";
+    FOR k := 1 TO Check.Random(seed, 4) DO
+      c := Check.Random(seed, 6);
+      IF c = 0 THEN s := s + "\\u00e9" ELSIF c = 1 THEN s := s + "\\n" ELSIF c = 2 THEN s := s + "\u{E9}" ELSE s := s + "ab" END
+    END;
+    s := s + "\""
+  END Quoted;
+
+  PROCEDURE Value(depth: INTEGER);
+  VAR k, kind, last: INTEGER;
+  BEGIN
+    Space; kind := Check.Random(seed, 8); IF depth = 0 THEN kind := 4 + kind MOD 4 END;
+    IF kind <= 1 THEN
+      s := s + "{"; last := Check.Random(seed, 4);
+      FOR k := 1 TO last DO Space; Quoted; Space; s := s + ":"; Value(depth - 1); IF k < last THEN s := s + "," END END;
+      s := s + "}"
+    ELSIF kind <= 3 THEN
+      s := s + "["; last := Check.Random(seed, 4);
+      FOR k := 1 TO last DO Value(depth - 1); IF k < last THEN s := s + "," END END;
+      s := s + "]"
+    ELSIF kind = 4 THEN Quoted
+    ELSIF kind = 5 THEN s := s + "-10.5E+07"
+    ELSIF kind = 6 THEN s := s + "0"
+    ELSE k := Check.Random(seed, 3); IF k = 0 THEN s := s + "true" ELSIF k = 1 THEN s := s + "false" ELSE s := s + "null" END END;
+    Space
+  END Value;
+
+BEGIN
+  Check.Compiled(Grammars.Json, g); seed := 12;
+  FOR k := 1 TO 3000 DO
+    s := ""; Value(3); ok := Peg.Parse(g, s, t); Check.Same(Peg.Problem(t), "", s); ASSERT(IsJson(s));
+    FOR m := 1 TO 3 DO   (* leave one character out, change one, or add one *)
+      at := Check.Random(seed, LEN(s)); changed := "";
+      changed := Part(s, 0, at);
+      IF m > 1 THEN changed := changed + STR(Letters[Check.Random(seed, LEN(Letters))]) END;
+      IF m < 3 THEN changed := changed + Part(s, at + 1, LEN(s)) ELSE changed := changed + Part(s, at, LEN(s)) END;
+      ok := Peg.Parse(g, changed, t);
+      IF ok # IsJson(changed) THEN Check.Same(Peg.Problem(t), "the other judge disagrees", changed) END;
+      IF ok THEN INC(right) ELSE INC(wrong) END
+    END
+  END;
+  ASSERT((right > 500) & (wrong > 500))
+END TestRandom;
+
+END Formats.JsonTest.

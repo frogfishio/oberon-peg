@@ -1,0 +1,8 @@
+417|Harbour, north|2
+2026-12-30|1430|-35|81|NNW|12
+2026-12-31|0|-39|none|N|9
+fault 17|battery low
+417|Harbour, north|2
+2026-12-30|1430|-35|81|NNW|12
+2026-12-31|0|-39|none|N|9
+fault 17|battery low

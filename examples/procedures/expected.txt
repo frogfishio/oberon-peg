@@ -1,0 +1,4 @@
+host is localhost
+port is 8080
+2:5: expected [a-z] or " = "
+2:1: port is here twice

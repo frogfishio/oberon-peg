@@ -1,0 +1,151 @@
+(* Procedures for the rules. *)
+MODULE Peg.ActionsTest;
+IMPORT Check, Out, Peg;
+
+TYPE
+  Numbers = RECORD (Peg.State) x: REAL END;
+  Trace = RECORD (Peg.State) log: STRING END;
+  Stack = RECORD (Peg.State) value: ARRAY 100 OF INTEGER; top: INTEGER END;
+
+PROCEDURE Note(VAR s: Peg.State; VAR m: Peg.Match);
+VAR x: STRING;
+BEGIN
+  Peg.GetText(m, "x", x); CASE s OF Trace: s.log := s.log + x + ";" END;
+  IF x = "bad" THEN Peg.Refuse(m, "x", "refused") END
+END Note;
+
+PROCEDURE Close(VAR s: Peg.State; VAR m: Peg.Match);
+BEGIN CASE s OF Trace: s.log := s.log + ")" END
+END Close;
+
+PROCEDURE Traced(source, text: STRING): STRING;
+VAR g: Peg.Grammar; r: Peg.Reader; s: Trace; problem: STRING;
+BEGIN
+  Check.Compiled(source, g); Peg.PrepareCompiled(r, g); Peg.On(r, "Note", Note);
+  IF Peg.GoesTo(g, "Close") THEN Peg.On(r, "Close", Close) END;
+  IF ~Peg.Read(r, text, s, problem) THEN s.log := s.log + " " + problem END
+RETURN s.log END Traced;
+
+PROCEDURE TestOrder*;
+CONST List = "L <- '(' (L / W)* ')' -> Close\nW <- x:[a-z]+ ' '? -> Note";
+BEGIN
+  Check.Same(Traced(List, "(a (b c )d )"), "a;b;c;)d;)", "inner first, in the order of the text");
+  (* The first choice matches b, runs over it and is given up. Its action never runs. *)
+  Check.Same(Traced("A <- W '!' / 'b' W\nW <- x:[a-z] -> Note", "bc"), "c;", "a choice that was given up");
+  Check.Same(Traced("A <- &W W\nW <- x:[a-z] -> Note", "b"), "b;", "lookahead");
+  Check.Same(Traced(List, "(a b"), " 1:5: expected [a-z], \" \", L, W or \")\"", "no action at all");
+  Check.Same(Traced("L <- (W ',')*\nW <- x:[a-z]+ -> Note", "a,b,c"), " 1:6: expected [a-z] or \",\"", "none for the part that matches");
+  Check.Same(Traced(List, "(a \u{62}ad c )"), "a;bad; 1:4: refused", "none after a refusal");
+  Check.Same(Traced("L <- x:[a-z]+ -> Note -> Close", "ok"), "ok;)", "two arrows");
+  Check.Same(Traced("L <- x:[a-z]+ -> Note -> Close", "bad"), "bad; 1:1: refused", "nor for the second arrow of the same rule")
+END TestOrder;
+
+(* Values travel up through the state, here a stack, however deep the rules are. *)
+PROCEDURE Push(VAR s: Peg.State; VAR m: Peg.Match);
+VAR x: INTEGER;
+BEGIN Peg.GetInt(m, "n", x); CASE s OF Stack: s.value[s.top] := x; INC(s.top) END
+END Push;
+
+PROCEDURE Apply(VAR s: Peg.State; VAR m: Peg.Match);
+VAR op: STRING;
+BEGIN
+  Peg.GetText(m, "op", op);
+  CASE s OF Stack:
+    DEC(s.top);
+    IF op = "+" THEN s.value[s.top - 1] := s.value[s.top - 1] + s.value[s.top]
+    ELSIF op = "-" THEN s.value[s.top - 1] := s.value[s.top - 1] - s.value[s.top]
+    ELSE s.value[s.top - 1] := s.value[s.top - 1] * s.value[s.top] END
+  END
+END Apply;
+
+PROCEDURE TestStack*;
+CONST Sums = """
+  Sum     <- Product Added*
+  Added   <- op:[-+] Product -> Apply
+  Product <- Factor Times*
+  Times   <- op:'*' Factor   -> Apply
+  Factor  <- Number / '(' Sum ')'
+  Number  <- n:[0-9]+        -> Push
+  """::raw;
+VAR g: Peg.Grammar; r: Peg.Reader; s: Stack; problem: STRING;
+BEGIN
+  Check.Compiled(Sums, g); Peg.PrepareCompiled(r, g); Peg.On(r, "Push", Push);
+  ASSERT(~Peg.Read(r, "1", s, problem));
+  Check.Same(problem, "the grammar goes to Apply, but Peg.On never named a procedure for it", "a name without a procedure");
+  Peg.On(r, "Apply", Apply);
+  ASSERT(Peg.Read(r, "2*(3+4)-5-1", s, problem)); Check.Same(Out.IntText(s.value[0]), "8", "stack"); Check.Equal(s.top, 1, "stack")
+END TestStack;
+
+PROCEDURE TestNotation*;
+
+  PROCEDURE Wrong(source, want: STRING);
+  BEGIN Check.Same(Peg.Explain(source), want, source)
+  END Wrong;
+
+BEGIN
+  Wrong("A <- x: -> B", "1:9: something to match must follow the name and :");
+  Wrong("A <- x:&'a'", "1:8: & and ! take no characters, so there is nothing to keep");
+  Wrong("A <- x:'a'?", "1:6: write (name:e)? to keep something optional");
+  Wrong("A <- x:B*\nB <- 'b'", "1:6: write (name:Rule)* to keep each one");
+  Wrong("A <- (x:b)* \nb <- 'b'*", "1:11: what is repeated here can match nothing, so it would never end");
+  Wrong("A <- x:A 'a'", "1:8: the rule A begins with itself, so it would never end. Write a repetition, such as Sum <- Term ('+' Term)*");
+  Wrong("A <- 'a' ->", "1:12: a name must follow ->"); Wrong("A <- 'a' -> B -> C -> D", "1:23: a rule can go to two names at most");
+  Check.Same(Peg.Explain("A <- x:b* y:[a-z]* (z:B)? -> M.T -> C\nb <- 'b'\nB <- 'c' -> D"), "", "all of it")
+END TestNotation;
+
+PROCEDURE Twice(VAR s: Peg.State; VAR m: Peg.Match);
+BEGIN CASE s OF Stack: s.value[s.top - 1] := 2 * s.value[s.top - 1] END
+END Twice;
+
+(* Both arrows of a rule run, in the order in which they stand. *)
+PROCEDURE TestTwoArrows*;
+VAR g: Peg.Grammar; r: Peg.Reader; s: Stack; problem: STRING;
+BEGIN
+  Check.Compiled("A <- n:[0-9]+ op:[-+*] -> Push -> Twice", g); Peg.PrepareCompiled(r, g); Peg.On(r, "Push", Push); Peg.On(r, "Twice", Twice);
+  ASSERT(Peg.Read(r, "21+", s, problem));
+  Check.Same(Out.IntText(s.value[0]), "42", "two arrows"); Check.Equal(s.top, 1, "two arrows")
+END TestTwoArrows;
+
+PROCEDURE Number(VAR s: Peg.State; VAR m: Peg.Match);
+VAR x: REAL;
+BEGIN
+  x := 7.0; Peg.GetReal(m, "x", x);
+  IF Peg.Good(m) THEN
+    CASE s OF Numbers: s.x := x END
+  END
+END Number;
+
+(* Every usual way to write a number, each against the value that Oberon gives to the same one in the source. *)
+PROCEDURE TestReal*;
+VAR g: Peg.Grammar; r: Peg.Reader;
+
+  PROCEDURE Fits(text: STRING; want: REAL);
+  VAR s: Numbers; t: Peg.Tree; problem: STRING; x: REAL;
+  BEGIN
+    ASSERT(Peg.Read(r, text, s, problem)); Check.Same(problem, "", text); ASSERT(s.x = want);
+    ASSERT(Peg.Parse(g, text, t) & Peg.Real(t, Peg.Root, x) & (x = want))
+  END Fits;
+
+  PROCEDURE Refused(text: STRING);
+  VAR s: Numbers; t: Peg.Tree; problem: STRING; x: REAL;
+  BEGIN
+    ASSERT(~Peg.Read(r, text, s, problem)); ASSERT(s.x = 0.0);
+    Check.Same(problem, "1:1: x: \"" + text + "\" is not a number in the range of REAL", text);
+    x := 7.0; ASSERT(Peg.Parse(g, text, t) & ~Peg.Real(t, Peg.Root, x) & (x = 7.0))
+  END Refused;
+
+BEGIN
+  Check.Compiled("A <- x:[-+0-9.a-zE]+ -> Number", g); Peg.PrepareCompiled(r, g); Peg.On(r, "Number", Number);
+  Fits("0.1", 0.1); Fits("-3.5", -3.5); Fits(".5", 0.5); Fits("000123456789012345", 123456789012345.0);
+  Fits("0.0000000000000000000001", 1.0E-22);
+  (* more digits than a REAL holds *)
+  Fits("1234567890123456", 1234567890123456.0); Fits("0.00000000000000000000001", 1.0E-23); Fits("3.141592653589793", 3.141592653589793);
+  Fits("3.14159265358979312", 3.141592653589793); Fits("9007199254740993", 9007199254740992.0);
+  Fits("5.", 5.0); Fits("-.5", -0.5); Fits("+3.5", 3.5); Fits("7", 7.0);
+  Fits("1.5e-7", 1.5E-7); Fits("1E3", 1000.0); Fits("5.e2", 500.0); Fits(".5e+1", 5.0); Fits("1.7976931348623157e308", 1.7976931348623157E308);
+  Fits("1e-400", 0.0);
+  Refused("1.2.3"); Refused("-"); Refused("."); Refused("-."); Refused("1a"); Refused(".e5"); Refused("e5"); Refused("1e"); Refused("1e5.");
+  Refused("1..2"); Refused("--1"); Refused("1e400"); Refused("nan"); Refused("infinity")
+END TestReal;
+
+END Peg.ActionsTest.

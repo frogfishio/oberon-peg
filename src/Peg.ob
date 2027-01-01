@@ -1,0 +1,492 @@
+(** Parsers from a grammar. `Compile` a parsing expression grammar once, then `Parse` whole texts into trees. Positions count
+    characters, as STRING does. *)
+MODULE Peg;
+IMPORT Frames := Peg.Frames, Nodes := Peg.Nodes;
+
+CONST
+  (** Done. *)
+  Ok* = 0;
+  (** The grammar is wrong. `Explain` says where and why. *)
+  BadGrammar* = 1;
+  (** The grammar is over a limit. *)
+  TooLarge* = 2;
+  (** The text does not match the grammar. *)
+  NoMatch* = 3;
+  (** The parse needed more steps than its limit. *)
+  TooMuchWork* = 4;
+  (** More rules were open at the same time than the limit allows. *)
+  TooDeep* = 5;
+  (** The text has more than `MostText` characters. *)
+  TooLong* = 6;
+  (** There was no memory for the stack or the nodes. *)
+  NoMemory* = 7;
+  (** The grammar was never compiled. *)
+  NoGrammar* = 8;
+  (** An action refused the text. Only `Outcome` gives this and the next one. *)
+  Refused* = 9;
+  (** The program has a mistake: a name in `Peg.On` that the grammar never goes to, a name in a `Get` that the rule can never keep, or an
+      arrow without a procedure. *)
+  BadProgram* = 10;
+
+  (** The first node of a tree. *)
+  Root* = 0;
+  (** No node. *)
+  None* = -1;
+
+  (** Rules that may be open at the same time, unless `ParseWithin` says otherwise. *)
+  UsualOpen* = 4096;
+  (** The most that can be asked for. *)
+  MostOpen* = 65535;   (* LIMITS.md#open-rules *)
+  (** The most characters in a text. *)
+  MostText* = 1000000000;   (* LIMITS.md#length-of-a-text *)
+  StepsEach = 1000; StepsMore = 1000000;
+
+  Running = -1;
+  (* Instructions. `next` is the instruction that follows. *)
+  Any = 0;       (* takes one character *)
+  Set = 1;       (* takes one character of part x *)
+  Lit = 2;       (* takes the text of part x *)
+  Choice = 3;    (* from here on a failure goes back to this place in the text and on at x *)
+  Commit = 4;    (* ends the newest choice and goes on at x *)
+  Again = 5;     (* one turn of a repeat is done: goes on at x, and a failure from here on goes on at y *)
+  Back = 6;      (* ends the newest choice, goes back to its place in the text and on at x *)
+  Not = 7;       (* as Choice, for something that must not match *)
+  NotDone = 8;   (* it did match, so fail. x is 1 if it was any character *)
+  Call = 9;      (* rule y, whose instructions begin at x *)
+  Return = 10;
+  Fail = 11;
+  End = 12;      (* the whole text must be taken *)
+
+  InstrBytes = 8; PartBytes = 16; RuleBytes = 11; NodeBytes = 16;   (* LIMITS.md#fixed-by-the-formats *)
+  Visible = 1;                     (* flags of a rule: it gives a node *)
+  Filler = 2;                      (* small, can match nothing and has no visible rule inside, such as white space *)
+  Kept = 5;                        (* not a rule but a part with a name, name:e. It gives a node too, hence odd *)
+  MostArrows = 64;   (* LIMITS.md#size-of-a-grammar *)
+  ChoiceFrame = -1; NotFrame = -2;
+  MostNamed = 8;                   (* expected things in one message *)   (* LIMITS.md#expected-things *)
+
+TYPE
+  (** A compiled grammar. It is a plain value: assign it, keep it, use it for any number of texts. Nothing needs closing. *)
+  Grammar* = RECORD
+    (* Instructions of 8 bytes: op 1, y 3, x 4, lowest byte first. Parts of 16 bytes: the place and length in `letters` of what to match,
+       which is a text or pairs of first and last character, and of how to write it in a message. Rules of 11 bytes: place and length of
+       the name, flags, and up to two numbers in `arrows`, from 1. The kept parts follow the rules in the same table. *)
+    code, parts, rules: BYTES;
+    letters: STRING;
+    arrows: STRING      (* the names after ->, each with a line feed *)
+  END;
+
+  (** What a parse gives: the nodes, or what was wrong. A plain value, with nothing to free. *)
+  Tree* = RECORD
+    status, position, line, column: INTEGER;
+    wanted, found: STRING;
+    grammar: Grammar;
+    text: STRING;
+    (* Of 16 bytes: rule 2, depth 2, start 4, stop 4, after 4. Each node stands before its children. *)
+    nodes: BYTES
+  END;
+
+  (** The type of a parser. For the code that a later literal `::peg` writes. *)
+  Parser* = PROCEDURE (text: STRING; VAR tree: Tree): BOOLEAN;
+
+(* ---- Bytes and characters ---- *)
+
+PROCEDURE Number(b: BYTES; at, bytes: INTEGER): INTEGER;
+VAR x, i: INTEGER;
+BEGIN
+  FOR i := at + bytes - 1 TO at BY -1 DO x := 256 * x + b[i] END
+RETURN x END Number;
+
+PROCEDURE PutNumber(VAR to: ARRAY OF BYTE; at, bytes, x: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := at TO at + bytes - 1 DO to[i] := x MOD 256; x := x DIV 256 END
+END PutNumber;
+
+(* Give away the only reference, so that joining can grow the left side. *)
+PROCEDURE TakeBytes(VAR value: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := value; value := empty
+RETURN result END TakeBytes;
+
+PROCEDURE TakeText(VAR value: STRING): STRING;
+VAR result, empty: STRING;
+BEGIN result := value; value := empty
+RETURN result END TakeText;
+
+PROCEDURE Append(VAR to: STRING; from: STRING; start, count: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := start TO start + count - 1 DO to := TakeText(to) + STR(from[i]) END
+END Append;
+
+PROCEDURE Slice(from: STRING; start, count: INTEGER): STRING;
+VAR s: STRING;
+BEGIN Append(s, from, start, count)
+RETURN s END Slice;
+
+PROCEDURE Decimal(x: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  REPEAT s := STR(CHR(ORD("0") + x MOD 10)) + s; x := x DIV 10 UNTIL x = 0
+RETURN s END Decimal;
+
+PROCEDURE Hex(x: INTEGER): STRING;
+VAR s: STRING; d: INTEGER;
+BEGIN
+  REPEAT
+    d := x MOD 16; x := x DIV 16;
+    IF d < 10 THEN s := STR(CHR(ORD("0") + d)) + s ELSE s := STR(CHR(ORD("A") + d - 10)) + s END
+  UNTIL x = 0
+RETURN s END Hex;
+
+(* A text in quotes for a message. Control characters are written as in a grammar. *)
+PROCEDURE Quoted(from: STRING; start, count: INTEGER): STRING;
+VAR s, quote: STRING; i, c: INTEGER;
+BEGIN
+  quote := "\"";
+  FOR i := start TO start + count - 1 DO IF from[i] = "\"" THEN quote := "'" END END;
+  s := quote;
+  FOR i := start TO start + count - 1 DO
+    c := ORD(from[i]);
+    IF c = 10 THEN s := s + "\\n" ELSIF c = 13 THEN s := s + "\\r" ELSIF c = 9 THEN s := s + "\\t"
+    ELSIF (c < 32) OR (c >= 127) & (c < 160) THEN s := s + "\\u{" + Hex(c) + "}"
+    ELSE s := s + STR(from[i]) END
+  END
+RETURN s + quote END Quoted;
+
+PROCEDURE Locate(text: STRING; at: INTEGER; VAR line, column: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  line := 1; column := 1;
+  FOR i := 0 TO at - 1 DO IF text[i] = "\n" THEN INC(line); column := 1 ELSE INC(column) END END
+END Locate;
+
+(* ---- The matcher ---- *)
+
+PROCEDURE RuleName(g: Grammar; rule: INTEGER): STRING;
+RETURN Slice(g.letters, Number(g.rules, RuleBytes * rule, 4), Number(g.rules, RuleBytes * rule + 4, 4)) END RuleName;
+
+PROCEDURE Freeze(nodes: Nodes.List; count: INTEGER): BYTES;
+VAR page: ARRAY 256 * NodeBytes OF BYTE; one: ARRAY NodeBytes OF BYTE; result: BYTES; n: Nodes.Item; i, k: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+
+  PROCEDURE Put(VAR to: ARRAY OF BYTE; at: INTEGER);
+  BEGIN
+    Nodes.Get(nodes, i, n);
+    PutNumber(to, at, 2, n.rule); PutNumber(to, at + 2, 2, n.depth);
+    PutNumber(to, at + 4, 4, n.start); PutNumber(to, at + 8, 4, n.stop); PutNumber(to, at + 12, 4, n.after);
+    INC(i)
+  END Put;
+
+BEGIN
+  WHILE count - i >= 256 DO   (* LIMITS.md#blocks-for-copying *)
+    FOR k := 0 TO 255 DO Put(page, k * NodeBytes) END;   (* LIMITS.md#blocks-for-copying *)
+    result := TakeBytes(result) + BYTES(page)
+  END;
+  WHILE i < count DO Put(one, 0); result := TakeBytes(result) + BYTES(one) END
+RETURN result END Freeze;
+
+(* One run over the text. The first run finds the furthest place where something failed. A second one, with `gather`, takes the same
+   way again and collects what could have stood there. So a text that matches pays nothing for messages. *)
+PROCEDURE Run(g: Grammar; text: STRING; most, mostOpen: INTEGER; gather: BOOLEAN; VAR furthest: INTEGER; VAR wanted: STRING;
+              VAR result: BYTES): INTEGER;
+VAR
+  frames: Frames.List; nodes: Nodes.List; f: Frames.Item; node: Nodes.Item; named: ARRAY MostNamed OF STRING;
+  status, steps, pc, op, x, y, pos, top, count, open, level, quiet, names, c: INTEGER; failed, more: BOOLEAN;
+
+  PROCEDURE Push(back, kind, nodeOf: INTEGER);
+  BEGIN
+    f.back := back; f.pos := pos; f.nodes := count; f.kind := kind; f.node := nodeOf;
+    IF top < Frames.Count(frames) THEN Frames.Set(frames, top, f)
+    ELSIF ~Frames.Append(frames, f) THEN status := NoMemory END;
+    INC(top)
+  END Push;
+
+  PROCEDURE Pop;
+  BEGIN DEC(top); Frames.Get(frames, top, f)
+  END Pop;
+
+  PROCEDURE Name(s: STRING);
+  VAR i: INTEGER;
+  BEGIN
+    WHILE (i < names) & (named[i] # s) DO INC(i) END;
+    IF i = names THEN
+      IF names < MostNamed THEN named[names] := s; INC(names) ELSE more := TRUE END
+    END
+  END Name;
+
+  (* Something failed here. A visible rule that began here stands for its characters, but not the start of the grammar: that always begins
+     at 1:1, and its name tells nobody what to write. Optional white space is not worth naming. *)
+  PROCEDURE Missed(s: STRING);
+  VAR i, rule, flags: INTEGER; hidden, on: BOOLEAN; call: Frames.Item;
+  BEGIN
+    IF quiet = 0 THEN
+      IF ~gather THEN IF pos > furthest THEN furthest := pos END
+      ELSIF pos = furthest THEN
+        rule := -1; on := TRUE; i := top - 1;
+        WHILE on & (i >= 0) DO   (* from the innermost rule outwards *)
+          Frames.Get(frames, i, call); DEC(i);
+          IF call.kind >= 0 THEN
+            flags := g.rules[RuleBytes * call.kind + 8];
+            IF flags = Filler THEN hidden := TRUE; on := FALSE
+            ELSIF flags = Visible THEN IF call.pos # pos THEN on := FALSE ELSIF i >= 0 THEN rule := call.kind END END
+          END
+        END;
+        IF hidden THEN ELSIF rule >= 0 THEN Name(RuleName(g, rule)) ELSIF s # "" THEN Name(s) END
+      END
+    END
+  END Missed;
+
+  PROCEDURE PartText(x, field: INTEGER): INTEGER;
+  RETURN Number(g.parts, PartBytes * x + 4 * field, 4) END PartText;
+
+  PROCEDURE InSet(x: INTEGER): BOOLEAN;
+  VAR low, high, mid, first: INTEGER; c: CHAR;
+  BEGIN
+    c := text[pos]; first := PartText(x, 0); high := PartText(x, 1) DIV 2;   (* the pairs are sorted *)
+    WHILE low < high DO
+      mid := (low + high) DIV 2; INC(steps);
+      IF g.letters[first + 2 * mid + 1] < c THEN low := mid + 1 ELSE high := mid END
+    END
+  RETURN (low < PartText(x, 1) DIV 2) & (g.letters[first + 2 * low] <= c) END InSet;   (* LIMITS.md#fixed-by-the-formats *)
+
+  PROCEDURE IsHere(x: INTEGER; VAR n: INTEGER): BOOLEAN;
+  VAR first, i: INTEGER;
+  BEGIN
+    first := PartText(x, 0); n := PartText(x, 1);
+    IF n <= LEN(text) - pos THEN WHILE (i < n) & (g.letters[first + i] = text[pos + i]) DO INC(i) END END;
+    steps := steps + i
+  RETURN i = n END IsHere;
+
+  PROCEDURE Enter(rule: INTEGER);
+  BEGIN
+    IF open >= mostOpen THEN status := TooDeep
+    ELSE
+      INC(open);
+      IF ODD(g.rules[RuleBytes * rule + 8]) THEN
+        node.rule := rule; node.depth := level; node.start := pos; node.stop := pos; node.after := 0;
+        Push(pc + 1, rule, count);
+        IF count < Nodes.Count(nodes) THEN Nodes.Set(nodes, count, node)
+        ELSIF ~Nodes.Append(nodes, node) THEN status := NoMemory END;
+        INC(count); INC(level)
+      ELSE Push(pc + 1, rule, None) END;
+      pc := x
+    END
+  END Enter;
+
+  PROCEDURE Leave;
+  BEGIN
+    Pop; DEC(open); pc := f.back;
+    IF f.node # None THEN
+      Nodes.Get(nodes, f.node, node); node.stop := pos; node.after := count; Nodes.Set(nodes, f.node, node); DEC(level)
+    END
+  END Leave;
+
+  (* Go back to the newest choice, and close the rules that were opened after it. *)
+  PROCEDURE Retreat;
+  VAR done: BOOLEAN;
+  BEGIN
+    WHILE ~done & (top > 0) DO
+      Pop;
+      IF f.kind >= 0 THEN DEC(open); IF f.node # None THEN DEC(level) END
+      ELSE
+        IF f.kind = NotFrame THEN DEC(quiet) END;
+        pc := f.back; pos := f.pos; count := f.nodes; done := TRUE
+      END
+    END;
+    IF ~done THEN status := NoMatch END
+  END Retreat;
+
+BEGIN
+  DEFER Frames.Close(frames); DEFER Nodes.Close(nodes);
+  status := Running;
+  WHILE status = Running DO
+    INC(steps); failed := FALSE;
+    op := g.code[InstrBytes * pc]; y := Number(g.code, InstrBytes * pc + 1, 3); x := Number(g.code, InstrBytes * pc + 4, 4);
+    CASE op OF
+      Any:
+        IF pos < LEN(text) THEN INC(pos); INC(pc) ELSE Missed("any character"); failed := TRUE END
+    | Set:
+        IF (pos < LEN(text)) & InSet(x) THEN INC(pos); INC(pc)
+        ELSE
+          IF gather THEN Missed(Slice(g.letters, PartText(x, 2), PartText(x, 3))) ELSE Missed("") END;
+          failed := TRUE
+        END
+    | Lit:
+        IF IsHere(x, c) THEN pos := pos + c; INC(pc)
+        ELSE
+          IF gather THEN Missed(Quoted(g.letters, PartText(x, 0), c)) ELSE Missed("") END;
+          failed := TRUE
+        END
+    | Choice: Push(x, ChoiceFrame, None); INC(pc)
+    | Not: Push(x, NotFrame, None); INC(quiet); INC(pc)
+    | Commit: DEC(top); pc := x
+    | Again: DEC(top); Push(y, ChoiceFrame, None); pc := x
+    | Back: Pop; pos := f.pos; count := f.nodes; pc := x
+    | NotDone:
+        Pop; DEC(quiet); pos := f.pos; count := f.nodes; failed := TRUE;
+        IF x = 1 THEN Missed("the end") ELSE Missed("") END
+    | Call: Enter(y)
+    | Return: Leave
+    | Fail: failed := TRUE
+    | End:
+        IF pos = LEN(text) THEN status := Ok ELSE Missed("the end"); failed := TRUE END
+    END;
+    IF failed THEN Retreat END;
+    IF (status = Running) & (steps > most) THEN status := TooMuchWork END
+  END;
+  IF status = Ok THEN result := Freeze(nodes, count) END;
+  IF status IN {TooMuchWork, TooDeep, NoMemory} THEN furthest := pos END;
+  FOR c := 0 TO names - 1 DO
+    IF c = 0 THEN wanted := named[c]
+    ELSIF (c = names - 1) & ~more THEN wanted := wanted + " or " + named[c]
+    ELSE wanted := wanted + ", " + named[c] END
+  END;
+  IF more THEN wanted := wanted + " or something else" END
+RETURN status END Run;
+
+(** `Parse` with limits of your own: the steps, and how many rules may be open at the same time, up to `MostOpen`. With 0 or less nothing
+    can be parsed. *)
+PROCEDURE ParseWithin*(grammar: Grammar; text: STRING; steps, open: INTEGER; VAR tree: Tree): BOOLEAN;
+VAR empty: Tree; nodes: BYTES; wanted, ignored: STRING; at, again: INTEGER;
+BEGIN
+  tree := empty;
+  IF open > MostOpen THEN open := MostOpen END;
+  IF LEN(grammar.code) = 0 THEN tree.status := NoGrammar
+  ELSIF LEN(text) > MostText THEN tree.status := TooLong
+  ELSE
+    tree.status := Run(grammar, text, steps, open, FALSE, at, ignored, nodes);
+    IF tree.status = Ok THEN tree.grammar := grammar; tree.text := text; tree.nodes := nodes
+    ELSE
+      IF tree.status = NoMatch THEN again := Run(grammar, text, steps, open, TRUE, at, wanted, nodes) END;
+      tree.position := at; tree.wanted := wanted; Locate(text, at, tree.line, tree.column);
+      IF at < LEN(text) THEN tree.found := Quoted(text, at, 1) ELSE tree.found := "end" END
+    END
+  END
+RETURN tree.status = Ok END ParseWithin;
+
+(** TRUE if the whole text matches. `tree` then holds the nodes, otherwise what was wrong. The work is limited to 1,000 steps for each
+    character and 1,000,000 more, and twice that when the text does not match. *)
+PROCEDURE Parse*(grammar: Grammar; text: STRING; VAR tree: Tree): BOOLEAN;
+VAR most: INTEGER;
+BEGIN
+  IF LEN(text) <= MostText THEN most := StepsEach * LEN(text) + StepsMore END
+RETURN ParseWithin(grammar, text, most, UsualOpen, tree) END Parse;
+
+(* ---- What was wrong ---- *)
+
+(** `Ok`, or why there is no tree. *)
+PROCEDURE Status*(tree: Tree): INTEGER;
+RETURN tree.status END Status;
+
+(** Characters before the place where the text went wrong, or where the parse stopped. *)
+PROCEDURE Position*(tree: Tree): INTEGER;
+RETURN tree.position END Position;
+
+(** One line for people, such as `3:7: expected "," or "]"`, with line and column from 1. Empty if all is well. *)
+PROCEDURE Problem*(tree: Tree): STRING;
+VAR s: STRING;
+BEGIN
+  IF tree.status = Ok THEN
+  ELSIF tree.status = TooLong THEN s := "the text is too long"
+  ELSIF tree.status = NoGrammar THEN s := "the grammar was not compiled"
+  ELSE
+    s := Decimal(tree.line) + ":" + Decimal(tree.column) + ": ";
+    IF tree.status = NoMatch THEN
+      IF tree.wanted # "" THEN s := s + "expected " + tree.wanted ELSE s := s + "unexpected " + tree.found END
+    ELSIF tree.status = TooDeep THEN s := s + "nested too deeply"
+    ELSIF tree.status = TooMuchWork THEN s := s + "this text takes too much work"
+    ELSE s := s + "no memory" END
+  END
+RETURN s END Problem;
+
+(* ---- The tree ---- *)
+
+PROCEDURE Field(tree: Tree; node, at, bytes: INTEGER): INTEGER;
+RETURN Number(tree.nodes, NodeBytes * node + at, bytes) END Field;
+
+(** Nodes in the tree. *)
+PROCEDURE Size*(tree: Tree): INTEGER;
+RETURN LEN(tree.nodes) DIV NodeBytes END Size;
+
+(** The first node directly inside this one, or `None`. *)
+PROCEDURE First*(tree: Tree; node: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF Field(tree, node, 12, 4) > node + 1 THEN n := node + 1 ELSE n := None END   (* LIMITS.md#fixed-by-the-formats *)
+RETURN n END First;
+
+(** The next node beside this one, or `None`. *)
+PROCEDURE Next*(tree: Tree; node: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := Field(tree, node, 12, 4);
+  IF NodeBytes * n >= LEN(tree.nodes) THEN n := None
+  ELSIF Field(tree, n, 2, 2) # Field(tree, node, 2, 2) THEN n := None END
+RETURN n END Next;
+
+(** The name of the node: that of its rule, or of the kept part. *)
+PROCEDURE Name*(tree: Tree; node: INTEGER): STRING;
+RETURN RuleName(tree.grammar, Field(tree, node, 0, 2)) END Name;
+
+(* Whether a node can come from a rule or a kept part of this name. *)
+PROCEDURE CanGive(g: Grammar; name: STRING): BOOLEAN;
+VAR i, count: INTEGER;
+BEGIN
+  count := LEN(g.rules) DIV RuleBytes;
+  WHILE (i < count) & (~ODD(g.rules[RuleBytes * i + 8]) OR (RuleName(g, i) # name)) DO INC(i) END
+RETURN i < count END CanGive;
+
+(** Whether the node has this name. **A name that no node of the grammar can have traps**: it is a mistake in the program. *)
+PROCEDURE Is*(tree: Tree; node: INTEGER; name: STRING): BOOLEAN;
+VAR same: BOOLEAN;
+BEGIN
+  same := Name(tree, node) = name;
+  ASSERT(same OR CanGive(tree.grammar, name))   (* no node can have that name *)
+RETURN same END Is;
+
+(** Characters before the node. *)
+PROCEDURE Start*(tree: Tree; node: INTEGER): INTEGER;
+RETURN Field(tree, node, 4, 4) END Start;
+
+(** The line of the node, from 1. This and `Column` count from the start of the text, so call them for a message, not for every node. *)
+PROCEDURE Line*(tree: Tree; node: INTEGER): INTEGER;
+VAR line, column: INTEGER;
+BEGIN Locate(tree.text, Start(tree, node), line, column)
+RETURN line END Line;
+
+(** The column of the node in its line, from 1. *)
+PROCEDURE Column*(tree: Tree; node: INTEGER): INTEGER;
+VAR line, column: INTEGER;
+BEGIN Locate(tree.text, Start(tree, node), line, column)
+RETURN column END Column;
+
+(** Characters in the node. *)
+PROCEDURE Length*(tree: Tree; node: INTEGER): INTEGER;
+RETURN Field(tree, node, 8, 4) - Field(tree, node, 4, 4) END Length;
+
+(** The characters that the node matched. *)
+PROCEDURE Text*(tree: Tree; node: INTEGER): STRING;
+RETURN Slice(tree.text, Start(tree, node), Length(tree, node)) END Text;
+
+(** The node as a decimal number, with or without a sign. FALSE if it is none or too large. *)
+PROCEDURE Int*(tree: Tree; node: INTEGER; VAR x: INTEGER): BOOLEAN;
+CONST Least = -9223372036854775807 - 1;   (* LIMITS.md#fixed-by-the-formats *)
+VAR at, end, d, value: INTEGER; minus, ok: BOOLEAN;
+BEGIN
+  at := Start(tree, node); end := at + Length(tree, node);
+  IF at < end THEN
+    minus := tree.text[at] = "-";
+    IF minus OR (tree.text[at] = "+") THEN INC(at) END
+  END;
+  ok := at < end;
+  WHILE ok & (at < end) DO   (* below zero, where there is one number more *)
+    d := ORD(tree.text[at]) - ORD("0"); INC(at);
+    ok := (d >= 0) & (d <= 9) & (value >= -922337203685477580);   (* LIMITS.md#fixed-by-the-formats *)
+    IF ok THEN value := 10 * value; ok := value >= Least + d; IF ok THEN value := value - d END END
+  END;
+  IF ok & ~minus THEN ok := value # Least; IF ok THEN value := -value END END;
+  IF ok THEN x := value END
+RETURN ok END Int;
+
+END Peg.

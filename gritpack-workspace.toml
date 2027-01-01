@@ -1,0 +1,49 @@
+schema = 2
+
+[resolution]
+workspace = "prefer-compatible"
+
+[[members]]
+path = "."
+adapter = "native"
+role = "publishable"
+
+[[members]]
+path = "examples/lines"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/procedures"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/calc"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/weather"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/memory"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "test"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/tags"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/every"
+adapter = "native"
+role = "tooling"

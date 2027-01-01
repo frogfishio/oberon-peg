@@ -1,0 +1,100 @@
+MODULE ByRecords;
+(* Way 2: a rule fills a record. The author writes only the grammar, CheckCount and Minutes. A compiler with `::peg` would write the
+   rest. Here that part is written by hand, which is also way 3: walking the tree yourself. *)
+IMPORT Faults, Peg, Readings, Station, Text;
+
+CONST
+  Format = """
+    Report  <- '~STN ' station:digits ' "' name:[^"\n]* '"\n'
+               (readings:Reading / faults:Fault)*
+               '~END ' count:digits '\n'?                                     -> Station.Report -> CheckCount
+    Reading <- '@' day:date 'T' minute:Clock ' T=' temp:decimal 'C RH='
+               (humidity:digits '%' / noHumidity:'--')
+               ' W=' wind:[A-Z]+ '/' speed:digits '\n'                        -> Readings.Item
+    Clock   <- hours:digits ':' minutes:digits                                -> Minutes
+    Fault   <- '!ERR ' code:digits ' ' text:[^\n]* '\n'                       -> Faults.Item
+    date    <- digits '-' digits '-' digits
+    decimal <- '-'? digits ('.' digits)?
+    digits  <- [0-9]+
+    """::raw;
+
+PROCEDURE CheckCount(VAR r: Station.Report; VAR m: Peg.Match);
+VAR n: INTEGER;
+BEGIN
+  n := Readings.Count(r.readings);
+  IF r.count # n THEN
+    Peg.Refuse(m, "count", "the station sent " + Text.FromInt(r.count) + " readings, but " + Text.FromInt(n) + " are here")
+  END
+END CheckCount;
+
+PROCEDURE Minutes(hours, minutes: INTEGER; VAR m: Peg.Match): INTEGER;
+BEGIN IF (hours > 23) OR (minutes > 59) THEN Peg.Refuse(m, "", "there is no such time") END
+RETURN 60 * hours + minutes END Minutes;
+
+(* ---- What the compiler would write ---- *)
+
+PROCEDURE TakeClock(VAR m: Peg.Match; VAR x: INTEGER);
+VAR hours, minutes: INTEGER;
+BEGIN
+  Peg.GetInt(m, "hours", hours); Peg.GetInt(m, "minutes", minutes);
+  IF Peg.Good(m) THEN x := Minutes(hours, minutes, m) END
+END TakeClock;
+
+PROCEDURE TakeReading(t: Peg.Tree; VAR m: Peg.Match; VAR x: Readings.Item);
+VAR here: INTEGER;
+BEGIN
+  here := Peg.Here(m);
+  Peg.GetText(m, "day", x.day);
+  Peg.Go(m, Peg.First(t, Peg.Find(t, here, "minute"))); TakeClock(m, x.minute); Peg.Go(m, here);
+  Peg.GetReal(m, "temp", x.temp); Peg.GetInt(m, "humidity", x.humidity); x.noHumidity := Peg.Has(m, "noHumidity");
+  Peg.GetText(m, "wind", x.wind); Peg.GetInt(m, "speed", x.speed)
+END TakeReading;
+
+PROCEDURE TakeFault(VAR m: Peg.Match; VAR x: Faults.Item);
+BEGIN Peg.GetInt(m, "code", x.code); Peg.GetText(m, "text", x.text)
+END TakeFault;
+
+PROCEDURE Parse(g: Peg.Grammar; text: STRING; VAR r: Station.Report; VAR problem: STRING): BOOLEAN;
+VAR t: Peg.Tree; m: Peg.Match; n: INTEGER;
+
+  PROCEDURE OneReading;
+  VAR x: Readings.Item;
+  BEGIN
+    Peg.Go(m, Peg.First(t, n)); TakeReading(t, m, x);
+    IF Peg.Good(m) & ~Readings.Append(r.readings, x) THEN Peg.Refuse(m, "", "no memory") END
+  END OneReading;
+
+  PROCEDURE OneFault;
+  VAR x: Faults.Item;
+  BEGIN
+    Peg.Go(m, Peg.First(t, n)); TakeFault(m, x);
+    IF Peg.Good(m) & ~Faults.Append(r.faults, x) THEN Peg.Refuse(m, "", "no memory") END
+  END OneFault;
+
+BEGIN
+  IF ~Peg.Parse(g, text, t) THEN problem := Peg.Problem(t)
+  ELSE
+    Peg.Open(m, t); Peg.GetInt(m, "station", r.station); Peg.GetText(m, "name", r.name);
+    n := Peg.First(t, Peg.Root);
+    WHILE (n # Peg.None) & Peg.Good(m) DO   (* in the order of the text *)
+      IF Peg.Is(t, n, "readings") THEN OneReading ELSIF Peg.Is(t, n, "faults") THEN OneFault END;
+      n := Peg.Next(t, n)
+    END;
+    Peg.Go(m, Peg.Root); Peg.GetInt(m, "count", r.count);
+    IF Peg.Good(m) THEN CheckCount(r, m) END;
+    problem := Peg.Refusal(m)
+  END
+RETURN problem = "" END Parse;
+
+(* ---- The end of that part ---- *)
+
+(** The report as text, or the problem. *)
+PROCEDURE Result*(text: STRING): STRING;
+VAR g: Peg.Grammar; r: Station.Report; problem: STRING; at: INTEGER;
+BEGIN
+  ASSERT(Peg.Compile(Format, g, at) = Peg.Ok);
+  DEFER Station.Close(r);
+  IF Parse(g, text, r, problem) THEN problem := Station.Shown(r) END
+RETURN problem END Result;
+
+END ByRecords.

@@ -1,0 +1,12 @@
+MODULE Main;
+(* One report of a weather station, read in two ways. Both print the same. *)
+IMPORT ByProcedures, ByRecords, Console := IO.Console, Station;
+
+PROCEDURE main(): INTEGER;
+VAR ignored: INTEGER;
+BEGIN
+  ignored := Console.Print(ByProcedures.Result(Station.Sample));
+  ignored := Console.Print(ByRecords.Result(Station.Sample))
+RETURN 0 END main;
+
+END Main.

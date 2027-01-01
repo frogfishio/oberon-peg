@@ -1,0 +1,78 @@
+MODULE Formats.TablesTest;
+IMPORT Check, Grammars, Peg;
+
+(* CSV: the fields of each row, `|` after each and a line feed after each row. *)
+PROCEDURE Fields(t: Peg.Tree): STRING;
+VAR s, field: STRING; row, n, k, i: INTEGER;
+BEGIN
+  row := Peg.First(t, Peg.Root);
+  WHILE row # Peg.None DO
+    n := Peg.First(t, row);
+    WHILE n # Peg.None DO
+      k := Peg.First(t, n); field := Peg.Text(t, k); i := 0;
+      WHILE i < LEN(field) DO
+        s := s + STR(field[i]);
+        IF Peg.Is(t, k, "Quoted") & (field[i] = "\"") THEN INC(i) END;   (* "" stands for one *)
+        INC(i)
+      END;
+      s := s + "|"; n := Peg.Next(t, n)
+    END;
+    s := s + "\n"; row := Peg.Next(t, row)
+  END
+RETURN s END Fields;
+
+PROCEDURE Csv(g: Peg.Grammar; text: STRING): STRING;
+VAR t: Peg.Tree; s: STRING;
+BEGIN IF Peg.Parse(g, text, t) THEN s := Fields(t) ELSE s := Peg.Problem(t) END
+RETURN s END Csv;
+
+PROCEDURE TestCsv*;
+VAR g: Peg.Grammar;
+BEGIN
+  Check.Compiled(Grammars.Csv, g);
+  Check.Same(Csv(g, ""), "", "nothing");
+  Check.Same(Csv(g, "a,b\r\nc,d\r\n"), "a|b|\nc|d|\n", "two rows");
+  Check.Same(Csv(g, "a,b\nc,d"), "a|b|\nc|d|\n", "no line feed at the end");
+  Check.Same(Csv(g, ",\n\n"), "||\n|\n", "empty fields");
+  Check.Same(Csv(g, "\"a,\"\"b\"\"\n\",c"), "a,\"b\"\n|c|\n", "quotes");
+  Check.Same(Csv(g, "a\n\"b"), "2:3: expected [^\"], '\"\"' or '\"'", "open quote");
+  Check.Same(Csv(g, "a\"b"), "1:2: expected [^\",\\r\\n], \",\", \"\\r\\n\", \"\\n\" or the end", "quote inside")
+END TestCsv;
+
+PROCEDURE TestRandomCsv*;
+CONST Letters = "ab ,\"\n\r\u{E9}";
+VAR g: Peg.Grammar; seed, k, rows, fields, r, f, c: INTEGER; text, want: STRING; ch: CHAR; quoted: BOOLEAN;
+BEGIN
+  Check.Compiled(Grammars.Csv, g); seed := 7;
+  FOR k := 1 TO 2000 DO
+    text := ""; want := ""; rows := 1 + Check.Random(seed, 4); fields := 1 + Check.Random(seed, 4);
+    FOR r := 1 TO rows DO
+      FOR f := 1 TO fields DO
+        quoted := Check.Random(seed, 2) = 0; IF quoted THEN text := text + "\"" END;
+        FOR c := 1 TO Check.Random(seed, 5) DO
+          IF quoted THEN ch := Letters[Check.Random(seed, LEN(Letters))] ELSE ch := Letters[Check.Random(seed, 3)] END;
+          text := text + STR(ch); want := want + STR(ch); IF ch = "\"" THEN text := text + "\"" END
+        END;
+        IF quoted THEN text := text + "\"" END;
+        IF f < fields THEN text := text + "," END;
+        want := want + "|"
+      END;
+      IF Check.Random(seed, 2) = 0 THEN text := text + "\r\n" ELSE text := text + "\n" END; want := want + "\n"
+    END;
+    Check.Same(Csv(g, text), want, text)
+  END
+END TestRandomCsv;
+
+PROCEDURE TestIni*;
+VAR g: Peg.Grammar;
+BEGIN
+  Check.Compiled(Grammars.Ini, g);
+  Check.Same(Check.Result(g, ""), "Ini''", "nothing");
+  Check.Same(Check.Result(g, "; first\nx = 1\n\n[net]\nport= 80\n # more\nhost =a b"),
+             "Ini(Pair(Name'x' Value'1') Section(Name'net' Pair(Name'port' Value'80') Pair(Name'host' Value'a b')))", "a file");
+  Check.Same(Check.Result(g, "[a]\n[b]"), "Ini(Section(Name'a') Section(Name'b'))", "sections");
+  Check.Same(Check.Result(g, "[net\n"), "1:5: expected [A-Za-z0-9_.\\-] or \"]\"", "open section");
+  Check.Same(Check.Result(g, "a = 1\nport\n"), "2:5: expected [A-Za-z0-9_.\\-] or \"=\"", "no value")
+END TestIni;
+
+END Formats.TablesTest.

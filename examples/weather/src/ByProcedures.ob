@@ -1,0 +1,73 @@
+MODULE ByProcedures;
+(* Way 1: a rule goes to a procedure. It runs today, with the library alone. *)
+IMPORT Faults, Peg, Readings, Station, Text;
+
+CONST
+  Format = """
+    Report  <- Head (Reading / Fault)* End
+    Head    <- '~STN ' station:digits ' "' name:[^"\n]* '"\n'                 -> Begin
+    Reading <- '@' day:date 'T' Clock ' T=' temp:decimal 'C RH='
+               (humidity:digits '%' / noHumidity:'--')
+               ' W=' wind:[A-Z]+ '/' speed:digits '\n'                        -> AddReading
+    Clock   <- hours:digits ':' minutes:digits                                -> SetMinute
+    Fault   <- '!ERR ' code:digits ' ' text:[^\n]* '\n'                       -> AddFault
+    End     <- '~END ' count:digits '\n'?                                     -> CheckCount
+    date    <- digits '-' digits '-' digits
+    decimal <- '-'? digits ('.' digits)?
+    digits  <- [0-9]+
+    """::raw;
+
+TYPE Import = RECORD (Peg.State) report: Station.Report; minute: INTEGER END;
+
+PROCEDURE Begin(VAR s: Peg.State; VAR m: Peg.Match);
+BEGIN
+  CASE s OF Import: Peg.GetInt(m, "station", s.report.station); Peg.GetText(m, "name", s.report.name) END
+END Begin;
+
+(* The clock is inside the reading, so it comes first and leaves its value in the state. *)
+PROCEDURE SetMinute(VAR s: Peg.State; VAR m: Peg.Match);
+VAR h, min: INTEGER;
+BEGIN
+  Peg.GetInt(m, "hours", h); Peg.GetInt(m, "minutes", min);
+  IF (h > 23) OR (min > 59) THEN Peg.Refuse(m, "", "there is no such time") END;
+  CASE s OF Import: IF Peg.Good(m) THEN s.minute := 60 * h + min END END
+END SetMinute;
+
+PROCEDURE AddReading(VAR s: Peg.State; VAR m: Peg.Match);
+VAR x: Readings.Item;
+BEGIN
+  Peg.GetText(m, "day", x.day); Peg.GetReal(m, "temp", x.temp); Peg.GetInt(m, "humidity", x.humidity);
+  x.noHumidity := Peg.Has(m, "noHumidity"); Peg.GetText(m, "wind", x.wind); Peg.GetInt(m, "speed", x.speed);
+  CASE s OF Import: x.minute := s.minute; IF Peg.Good(m) & ~Readings.Append(s.report.readings, x) THEN Peg.Refuse(m, "", "no memory") END END
+END AddReading;
+
+PROCEDURE AddFault(VAR s: Peg.State; VAR m: Peg.Match);
+VAR x: Faults.Item;
+BEGIN
+  Peg.GetInt(m, "code", x.code); Peg.GetText(m, "text", x.text);
+  CASE s OF Import: IF Peg.Good(m) & ~Faults.Append(s.report.faults, x) THEN Peg.Refuse(m, "", "no memory") END END
+END AddFault;
+
+PROCEDURE CheckCount(VAR s: Peg.State; VAR m: Peg.Match);
+VAR n: INTEGER;
+BEGIN
+  CASE s OF Import:
+    Peg.GetInt(m, "count", s.report.count); n := Readings.Count(s.report.readings);
+    IF s.report.count # n THEN
+      Peg.Refuse(m, "count", "the station sent " + Text.FromInt(s.report.count) + " readings, but " + Text.FromInt(n) + " are here")
+    END
+  END
+END CheckCount;
+
+(** The report as text, or the problem. *)
+PROCEDURE Result*(text: STRING): STRING;
+VAR r: Peg.Reader; s: Import; problem: STRING;
+BEGIN
+  Peg.Prepare(r, Format);
+  Peg.On(r, "Begin", Begin); Peg.On(r, "AddReading", AddReading); Peg.On(r, "SetMinute", SetMinute);
+  Peg.On(r, "AddFault", AddFault); Peg.On(r, "CheckCount", CheckCount);
+  DEFER Station.Close(s.report);
+  IF Peg.Read(r, text, s, problem) THEN problem := Station.Shown(s.report) END
+RETURN problem END Result;
+
+END ByProcedures.

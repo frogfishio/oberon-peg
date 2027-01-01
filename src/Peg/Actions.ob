@@ -1,0 +1,320 @@
+MODULE Peg;
+(* From a match to the program's own data. A third part of Peg. The actions run after the whole text has matched. *)
+
+IMPORT Frames := Peg.Frames, P := Text.Parse, T := Text;
+
+CONST Uncompiled = "the grammar was not compiled";
+
+TYPE
+  (** What your actions work on. Extend it with your own fields: `TYPE Import = RECORD (Peg.State) rows: Rows.List END`. *)
+  State* = RECORD outcome: INTEGER END;
+
+  (** One match of a rule, for an action: the parts that the rule keeps, and a place for a refusal. *)
+  Match* = RECORD
+    tree: Tree; node: INTEGER;
+    refused: BOOLEAN; at: INTEGER; why: STRING    (* at is None for a mistake of the program *)
+  END;
+
+  (** What a rule goes to. Look at your own state with `CASE state OF Import: ... END`. *)
+  Action* = PROCEDURE (VAR state: State; VAR m: Match);
+
+  (** A grammar with the procedures for the names after its arrows. A plain value. It also keeps the first mistake that the program
+      made in `Prepare` and `On`, and `Read` gives it. *)
+  Reader* = RECORD
+    grammar: Grammar;
+    action: ARRAY MostArrows + 1 OF Action;
+    mistake: STRING; status: INTEGER
+  END;
+
+(* ---- Kept parts ---- *)
+
+PROCEDURE ArrowName(g: Grammar; number: INTEGER): STRING;
+VAR i, start: INTEGER; name: STRING;
+BEGIN
+  WHILE (i < LEN(g.arrows)) & (number > 0) DO
+    start := i; WHILE g.arrows[i] # "\n" DO INC(i) END;
+    DEC(number); IF number = 0 THEN name := Slice(g.arrows, start, i - start) END; INC(i)
+  END
+RETURN name END ArrowName;
+
+(* The first node directly inside this one that has the name, or None. *)
+PROCEDURE Seek(tree: Tree; node: INTEGER; name: STRING): INTEGER;
+BEGIN
+  node := First(tree, node);
+  WHILE (node # None) & (Name(tree, node) # name) DO node := Next(tree, node) END
+RETURN node END Seek;
+
+(** The next node beside this one that has the same name, or `None`. *)
+PROCEDURE NextSame*(tree: Tree; node: INTEGER): INTEGER;
+VAR name: STRING;
+BEGIN
+  name := Name(tree, node); node := Next(tree, node);
+  WHILE (node # None) & (Name(tree, node) # name) DO node := Next(tree, node) END
+RETURN node END NextSame;
+
+(** The first node directly inside this one that comes from the kept part or rule of this name, or `None`. **A name that no node of
+    the grammar can have traps**: it is a mistake in the program. *)
+PROCEDURE Find*(tree: Tree; node: INTEGER; name: STRING): INTEGER;
+BEGIN
+  node := Seek(tree, node, name);
+  ASSERT((node # None) OR CanGive(tree.grammar, name))   (* no node can have that name *)
+RETURN node END Find;
+
+(** For code that a later literal `::peg` writes: begin with a tree, at its root. A `Reader` does this for your actions. *)
+PROCEDURE Open*(VAR m: Match; tree: Tree);
+BEGIN m.tree := tree; m.node := Root; m.refused := FALSE; m.why := ""
+END Open;
+
+(** For code that a later literal `::peg` writes: go to another node of the same tree. *)
+PROCEDURE Go*(VAR m: Match; node: INTEGER);
+BEGIN m.node := node
+END Go;
+
+(** For code that a later literal `::peg` writes: the node where the match is. *)
+PROCEDURE Here*(m: Match): INTEGER;
+RETURN m.node END Here;
+
+(** All characters that the rule matched, for example to check a sum over them. *)
+PROCEDURE Matched*(m: Match): STRING;
+RETURN Text(m.tree, m.node) END Matched;
+
+(** Whether the rule kept something under this name. **A name that no node of the grammar can have traps**: it is a mistake in the
+    program. *)
+PROCEDURE Has*(m: Match; name: STRING): BOOLEAN;
+RETURN Find(m.tree, m.node, name) # None END Has;
+
+(** Refuse the text with words of your own. The place is that of the kept part, or of the whole rule if `name` is empty or the part is
+    absent. Only the first refusal counts, and no further action runs. **A name that no node of the grammar can have traps**: it is a
+    mistake in the program. *)
+PROCEDURE Refuse*(VAR m: Match; name, why: STRING);
+VAR n: INTEGER;
+BEGIN
+  IF ~m.refused THEN
+    n := m.node;
+    IF name # "" THEN n := Find(m.tree, m.node, name); IF n = None THEN n := m.node END END;
+    m.refused := TRUE; m.at := Start(m.tree, n); m.why := why
+  END
+END Refuse;
+
+(** FALSE after a refusal, also one by a `Get`. *)
+PROCEDURE Good*(m: Match): BOOLEAN;
+RETURN ~m.refused END Good;
+
+(* Where the instructions of a rule or kept part begin. Each one is called somewhere, the first rule by the first instruction. *)
+PROCEDURE BeginOf(g: Grammar; rule: INTEGER): INTEGER;
+VAR k: INTEGER;
+BEGIN
+  WHILE (g.code[InstrBytes * k] # Call) OR (Number(g.code, InstrBytes * k + 1, 3) # rule) DO INC(k) END
+RETURN Number(g.code, InstrBytes * k + 4, 4) END BeginOf;
+
+(* Whether a node of this rule can have one of that name directly inside. A rule without a node leaves its parts to the rule that uses
+   it. What & and ! look at leaves no node. *)
+PROCEDURE CanHold(g: Grammar; rule: INTEGER; name: STRING): BOOLEAN;
+VAR begins: ARRAY MostRules + 1 OF INTEGER; count, next, pc, op, x, y, k: INTEGER; found: BOOLEAN;
+BEGIN
+  begins[0] := BeginOf(g, rule); count := 1;   (* this rule, and the ones without a node that it uses *)
+  WHILE (next < count) & ~found DO
+    pc := begins[next]; INC(next); op := g.code[InstrBytes * pc];
+    WHILE (op # Return) & ~found DO
+      y := Number(g.code, InstrBytes * pc + 1, 3); x := Number(g.code, InstrBytes * pc + 4, 4);
+      IF op = Call THEN
+        IF ODD(g.rules[RuleBytes * y + 8]) THEN found := RuleName(g, y) = name
+        ELSE
+          k := 0; WHILE (k < count) & (begins[k] # x) DO INC(k) END;
+          IF k = count THEN begins[count] := x; INC(count) END
+        END;
+        INC(pc)
+      ELSIF op = Not THEN pc := x
+      ELSIF op = Choice THEN IF g.code[InstrBytes * (x - 1)] = Back THEN pc := x ELSE INC(pc) END   (* Back ends what & looks at *)
+      ELSE INC(pc) END;
+      op := g.code[InstrBytes * pc]
+    END
+  END
+RETURN found END CanHold;
+
+PROCEDURE Called(g: Grammar; rule: INTEGER): STRING;
+VAR s: STRING;
+BEGIN IF g.rules[RuleBytes * rule + 8] = Kept THEN s := "the part " ELSE s := "the rule " END
+RETURN s + RuleName(g, rule) END Called;
+
+(* A `Get` asks for a name that this rule can never keep. Say who does keep it. *)
+PROCEDURE Misnamed(g: Grammar; rule: INTEGER; call, name: STRING): STRING;
+VAR s: STRING; k, count: INTEGER;
+BEGIN
+  s := "Peg." + call + " asks for " + name; count := LEN(g.rules) DIV RuleBytes;
+  WHILE (k < count) & ~(ODD(g.rules[RuleBytes * k + 8]) & CanHold(g, k, name)) DO INC(k) END;
+  IF k = count THEN s := s + ", but the grammar keeps nothing under that name"
+  ELSE s := s + " in " + Called(g, rule) + ", but " + Called(g, k) + " keeps it" END
+RETURN s END Misnamed;
+
+(* The place of a kept part, or FALSE. A name that this rule can never keep is a mistake of the program, not of the text. *)
+PROCEDURE Kept0(VAR m: Match; call, name: STRING; VAR node: INTEGER): BOOLEAN;
+VAR rule: INTEGER;
+BEGIN
+  node := None;
+  IF ~m.refused THEN
+    node := Seek(m.tree, m.node, name);
+    IF node = None THEN
+      rule := Field(m.tree, m.node, 0, 2);
+      IF ~CanHold(m.tree.grammar, rule, name) THEN
+        m.refused := TRUE; m.at := None; m.why := Misnamed(m.tree.grammar, rule, call, name)
+      END
+    END
+  END
+RETURN node # None END Kept0;
+
+PROCEDURE Unfit(VAR m: Match; name: STRING; node: INTEGER; why: STRING);
+BEGIN
+  IF Length(m.tree, node) <= 40 THEN Refuse(m, name, name + ": " + Quoted(m.tree.text, Start(m.tree, node), Length(m.tree, node)) + why)
+  ELSE Refuse(m, name, name + ": this" + why) END
+END Unfit;
+
+(** The characters of a kept part. This holds for every `Get`: of several parts with the same name it gives **the first one**. An absent
+    part leaves the variable alone. A name that this rule can never keep ends the reading, and `Read` says so: a part inside a rule with a
+    capital letter or an arrow belongs to that rule. A procedure that serves several rules asks `Has` first. *)
+PROCEDURE GetText*(VAR m: Match; name: STRING; VAR x: STRING);
+VAR n: INTEGER;
+BEGIN IF Kept0(m, "GetText", name, n) THEN x := Text(m.tree, n) END
+END GetText;
+
+(** A kept part as a whole number, the first one of this name. Refuses the text if it is none, or beyond 64 bits. *)
+PROCEDURE GetInt*(VAR m: Match; name: STRING; VAR x: INTEGER);
+VAR n: INTEGER;
+BEGIN
+  IF Kept0(m, "GetInt", name, n) & ~Int(m.tree, n, x) THEN Unfit(m, name, n, " is not a whole number in the range of 64 bits") END
+END GetInt;
+
+(** The node as a number such as -3.5, .5, 5. or 1.5e-7, with any number of digits. The nearest REAL. FALSE, and `x` as it was, if it is
+    no number or beyond the largest REAL. A number too small for a REAL gives 0. *)
+PROCEDURE Real*(tree: Tree; node: INTEGER; VAR x: REAL): BOOLEAN;
+VAR s, whole: STRING; i, digits, errorAt: INTEGER; c: CHAR; point, exponent: BOOLEAN;
+BEGIN
+  (* ParseReal wants a digit on both sides of a point. *)
+  s := Text(tree, node);
+  FOR i := 0 TO LEN(s) - 1 DO
+    c := s[i]; exponent := exponent OR (c = "e") OR (c = "E");
+    IF ~exponent & (c >= "0") & (c <= "9") THEN INC(digits) END;
+    IF (c = ".") & ~point THEN
+      point := TRUE; IF digits = 0 THEN whole := TakeText(whole) + "0" END; whole := TakeText(whole) + ".";
+      IF i = LEN(s) - 1 THEN whole := whole + "0" ELSIF (s[i + 1] = "e") OR (s[i + 1] = "E") THEN whole := whole + "0" END
+    ELSE whole := TakeText(whole) + STR(c) END
+  END
+RETURN (digits > 0) & (T.ParseReal(whole, x, errorAt) = P.Ok) END Real;
+
+(** A kept part as a number such as -3.5, .5, 5. or 1.5e-7, with any number of digits, the first one of this name. The nearest REAL.
+    Refuses the text if it is no number, or beyond the largest REAL. A number too small for a REAL gives 0. *)
+PROCEDURE GetReal*(VAR m: Match; name: STRING; VAR x: REAL);
+VAR n: INTEGER;
+BEGIN
+  IF Kept0(m, "GetReal", name, n) & ~Real(m.tree, n, x) THEN Unfit(m, name, n, " is not a number in the range of REAL") END
+END GetReal;
+
+(** For code that a later literal `::peg` writes: `line:column: words` of the refusal, or nothing. A mistake of the program has no
+    place, only words. *)
+PROCEDURE Refusal*(m: Match): STRING;
+VAR line, column: INTEGER; s: STRING;
+BEGIN
+  IF m.refused THEN
+    IF m.at # None THEN Locate(m.tree.text, m.at, line, column); s := Decimal(line) + ":" + Decimal(column) + ": " END;
+    s := s + m.why
+  END
+RETURN s END Refusal;
+
+(* ---- A grammar with its procedures ---- *)
+
+(** Begin a reader with the text of a grammar. If the grammar is wrong, `Read` says so. *)
+PROCEDURE Prepare*(VAR r: Reader; source: STRING);
+VAR empty: Reader; why: STRING; at, line, column: INTEGER;
+BEGIN
+  r := empty; r.status := ReadGrammar(source, r.grammar, at, why);
+  IF r.status # Ok THEN
+    Locate(source, at, line, column); r.mistake := "the grammar, " + Decimal(line) + ":" + Decimal(column) + ": " + why
+  END
+END Prepare;
+
+(** Begin a reader with a grammar that is compiled already, for example one that several readers share. *)
+PROCEDURE PrepareCompiled*(VAR r: Reader; grammar: Grammar);
+VAR empty: Reader;
+BEGIN
+  r := empty; r.grammar := grammar;
+  IF LEN(grammar.code) = 0 THEN r.status := NoGrammar; r.mistake := Uncompiled END
+END PrepareCompiled;
+
+(* The number of a name after an arrow, or 0. *)
+PROCEDURE ArrowOf(g: Grammar; name: STRING): INTEGER;
+VAR k: INTEGER;
+BEGIN
+  IF name # "" THEN k := MostArrows; WHILE (k > 0) & (ArrowName(g, k) # name) DO DEC(k) END END
+RETURN k END ArrowOf;
+
+(** Whether some rule of the grammar goes to this name. *)
+PROCEDURE GoesTo*(grammar: Grammar; name: STRING): BOOLEAN;
+RETURN ArrowOf(grammar, name) > 0 END GoesTo;
+
+(** Say which procedure a name after `->` means. If the grammar never goes to this name, `Read` says so. *)
+PROCEDURE On*(VAR r: Reader; name: STRING; action: Action);
+VAR k: INTEGER;
+BEGIN
+  IF LEN(r.grammar.code) = 0 THEN IF r.status = Ok THEN r.status := NoGrammar; r.mistake := Uncompiled END   (* `Prepare` was forgotten *)
+  ELSIF r.status = Ok THEN   (* only the first mistake counts *)
+    k := ArrowOf(r.grammar, name);
+    IF k > 0 THEN r.action[k] := action
+    ELSE r.status := BadProgram; r.mistake := "Peg.On names " + name + ", but the grammar never goes to it" END
+  END
+END On;
+
+(* The first name after an arrow without a procedure, or nothing. *)
+PROCEDURE Unbound(r: Reader): STRING;
+VAR k: INTEGER; name: STRING;
+BEGIN
+  k := 1; WHILE (k <= MostArrows) & (r.action[k] # NIL) DO INC(k) END;
+  IF k <= MostArrows THEN name := ArrowName(r.grammar, k) END
+RETURN name END Unbound;
+
+(** Read a whole text. If it matches, each rule with an arrow runs its actions: inner rules before outer ones, otherwise in the order of
+    the text. FALSE and one line in `problem` if the text does not match, an action refuses, or the program has a mistake. `Outcome`
+    tells these apart. After a refusal the actions before it have run, so throw the state away. *)
+PROCEDURE Read*(r: Reader; text: STRING; VAR state: State; VAR problem: STRING): BOOLEAN;
+VAR tree: Tree; m: Match; n, size, rule, top, status: INTEGER; open: Frames.List; f: Frames.Item;
+
+  PROCEDURE Act(node: INTEGER);
+  VAR k, arrow: INTEGER; act: Action;
+  BEGIN
+    rule := Field(m.tree, node, 0, 2);
+    FOR k := 9 TO 10 DO   (* LIMITS.md#fixed-by-the-formats *)
+      arrow := r.grammar.rules[RuleBytes * rule + k];
+      IF (arrow # 0) & ~m.refused THEN m.node := node; act := r.action[arrow]; act(state, m) END
+    END
+  END Act;
+
+BEGIN
+  DEFER Frames.Close(open);
+  status := r.status; problem := r.mistake;
+  IF status = Ok THEN
+    problem := Unbound(r);
+    IF problem # "" THEN
+      status := BadProgram; problem := "the grammar goes to " + problem + ", but Peg.On never named a procedure for it"
+    ELSIF ~Parse(r.grammar, text, tree) THEN status := tree.status; problem := Problem(tree)
+    ELSE
+      Open(m, tree); size := Size(tree);
+      WHILE ((n < size) OR (top > 0)) & (status = Ok) & ~m.refused DO
+        IF top > 0 THEN Frames.Get(open, top - 1, f) END;
+        IF (top > 0) & (f.back = n) THEN DEC(top); ASSERT(Frames.TakeLast(open, f)); Act(f.node)
+        ELSE
+          f.node := n; f.back := Field(m.tree, n, 12, 4); INC(n);
+          IF f.back = n THEN Act(f.node) ELSIF Frames.Append(open, f) THEN INC(top)
+          ELSE status := NoMemory; problem := "no memory" END
+        END
+      END;
+      IF m.refused THEN problem := Refusal(m); IF m.at = None THEN status := BadProgram ELSE status := Refused END END
+    END
+  END;
+  state.outcome := status
+RETURN status = Ok END Read;
+
+(** What the last `Read` with this state came to. `Ok`. `NoMatch` or `Refused`: the text is wrong. `BadProgram`, `BadGrammar`, `TooLarge`
+    or `NoGrammar`: the program is wrong, whatever the text. Otherwise the limit that was reached. *)
+PROCEDURE Outcome*(state: State): INTEGER;
+RETURN state.outcome END Outcome;
+
+END Peg.

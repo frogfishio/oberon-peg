@@ -1,0 +1,50 @@
+(* The programs in README.md are the examples, letter by letter, and so is what they print. Run the tests in the folder of README.md. *)
+MODULE ReadmeTest;
+IMPORT Host, Out;
+
+VAR readme: BYTES;
+
+PROCEDURE Here(at: INTEGER; part: BYTES): BOOLEAN;
+VAR i: INTEGER;
+BEGIN WHILE (i < LEN(part)) & (at + i < LEN(readme)) & (readme[at + i] = part[i]) DO INC(i) END
+RETURN i = LEN(part) END Here;
+
+PROCEDURE Block(fence: BYTES; path: STRING);
+VAR want: BYTES; at: INTEGER;
+BEGIN
+  want := fence + Host.ReadFile(path) + BYTES("```\n"::bytes);
+  WHILE (at < LEN(readme)) & ~Here(at, want) DO INC(at) END;
+  IF at = LEN(readme) THEN Out.String("README.md does not hold " + path + "\n"); ASSERT(FALSE) END
+END Block;
+
+(* The same for a part of a file: from the line that begins with `from` up to the empty line before the one that begins with `to`. *)
+PROCEDURE Part(path, from, to: STRING);
+VAR all, want: BYTES; at, start: INTEGER; one: ARRAY 1 OF BYTE;
+
+  PROCEDURE Line(what: STRING; at: INTEGER): INTEGER;
+  VAR i: INTEGER;
+  BEGIN
+    REPEAT
+      INC(at); ASSERT(at < LEN(all)); i := 0;   (* the file has such a line *)
+      IF all[at - 1] = 10 THEN WHILE (i < LEN(what)) & (at + i < LEN(all)) & (all[at + i] = ORD(what[i])) DO INC(i) END END
+    UNTIL i = LEN(what)
+  RETURN at END Line;
+
+BEGIN
+  all := Host.ReadFile(path); start := Line(from, 0); want := BYTES("```oberon\n"::bytes);
+  FOR at := start TO Line(to, start) - 2 DO one[0] := all[at]; want := want + BYTES(one) END;
+  want := want + BYTES("```\n"::bytes);
+  at := 0; WHILE (at < LEN(readme)) & ~Here(at, want) DO INC(at) END;
+  IF at = LEN(readme) THEN Out.String("README.md does not hold that part of " + path + "\n"); ASSERT(FALSE) END
+END Part;
+
+PROCEDURE TestPrograms*;
+BEGIN
+  readme := Host.ReadFile("README.md");
+  Block(BYTES("```oberon\n"::bytes), "examples/lines/src/Settings.ob"); Block(BYTES("```oberon\n"::bytes), "examples/lines/src/Main.ob");
+  Block(BYTES("```text\n"::bytes), "examples/lines/expected.txt");
+  Block(BYTES("```oberon\n"::bytes), "examples/procedures/src/Main.ob"); Block(BYTES("```text\n"::bytes), "examples/procedures/expected.txt");
+  Part("examples/tags/src/Main.ob", "CONST", "PROCEDURE main"); Block(BYTES("```text\n"::bytes), "examples/tags/expected.txt")
+END TestPrograms;
+
+END ReadmeTest.

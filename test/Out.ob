@@ -1,0 +1,53 @@
+MODULE Out;
+IMPORT Console := Host.Console;
+
+(** Decimal text of any INTEGER. *)
+PROCEDURE IntText*(x: INTEGER): STRING;
+VAR s: STRING; digit: INTEGER; negative: BOOLEAN;
+BEGIN
+  negative := x < 0;
+  REPEAT
+    digit := x MOD 10;    (* 0..9, also for a negative x *)
+    x := x DIV 10;        (* rounds down *)
+    IF negative & (digit > 0) THEN digit := 10 - digit; x := x + 1 END;
+    s := STR(CHR(ORD("0") + digit)) + s
+  UNTIL x = 0;
+  IF negative THEN s := "-" + s END
+RETURN s END IntText;
+
+PROCEDURE Send(data: ARRAY OF BYTE; count: INTEGER);
+VAR at, moved, status: INTEGER;
+BEGIN
+  WHILE (at < count) & (status = 0) DO
+    status := Console.WriteSome(1, data, at, count - at, moved);
+    at := at + moved
+  END
+END Send;
+
+(** Write text to standard output as UTF-8. *)
+PROCEDURE String*(s: STRING);
+VAR buf: ARRAY 512 OF BYTE; i, n, c: INTEGER;
+
+  PROCEDURE Tail(shift: INTEGER);
+  BEGIN buf[n] := 128 + ASR(c, shift) MOD 64; INC(n) END Tail;
+
+BEGIN
+  FOR i := 0 TO LEN(s) - 1 DO
+    c := ORD(s[i]);
+    IF c < 80H THEN buf[n] := c; INC(n)
+    ELSIF c < 800H THEN buf[n] := 0C0H + ASR(c, 6); INC(n); Tail(0)
+    ELSIF c < 10000H THEN buf[n] := 0E0H + ASR(c, 12); INC(n); Tail(6); Tail(0)
+    ELSE buf[n] := 0F0H + ASR(c, 18); INC(n); Tail(12); Tail(6); Tail(0)
+    END;
+    IF n > LEN(buf) - 4 THEN Send(buf, n); n := 0 END
+  END;
+  Send(buf, n)
+END String;
+
+PROCEDURE Int*(x: INTEGER);
+BEGIN String(IntText(x)) END Int;
+
+PROCEDURE Ln*;
+BEGIN String("\n") END Ln;
+
+END Out.

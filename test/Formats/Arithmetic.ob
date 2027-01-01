@@ -1,0 +1,85 @@
+MODULE Formats.ArithmeticTest;
+IMPORT Check, Grammars, Out, Peg;
+
+PROCEDURE Value(t: Peg.Tree; n: INTEGER): INTEGER;
+VAR part, x, y: INTEGER; op: STRING;
+BEGIN
+  IF Peg.Is(t, n, "Number") THEN ASSERT(Peg.Int(t, n, x))
+  ELSE
+    part := Peg.First(t, n); x := Value(t, part); part := Peg.Next(t, part);
+    WHILE part # Peg.None DO
+      op := Peg.Text(t, part); part := Peg.Next(t, part);
+      y := Value(t, part); part := Peg.Next(t, part);
+      IF op = "+" THEN x := x + y ELSIF op = "-" THEN x := x - y ELSIF op = "*" THEN x := x * y ELSE x := x DIV y END
+    END
+  END
+RETURN x END Value;
+
+PROCEDURE Result(g: Peg.Grammar; text: STRING): STRING;
+VAR t: Peg.Tree; s: STRING;
+BEGIN
+  IF Peg.Parse(g, text, t) THEN s := Out.IntText(Value(t, Peg.Root)) ELSE s := Peg.Problem(t) END
+RETURN s END Result;
+
+PROCEDURE TestValues*;
+VAR g: Peg.Grammar;
+BEGIN
+  Check.Compiled(Grammars.Arithmetic, g);
+  Check.Same(Result(g, "1"), "1", "one");
+  Check.Same(Result(g, "2 + 3 * 4"), "14", "precedence");
+  Check.Same(Result(g, "(2 + 3) * 4"), "20", "parentheses");
+  Check.Same(Result(g, "10 - 4 - 3"), "3", "from the left");
+  Check.Same(Result(g, "100 / 5 / 2"), "10", "from the left");
+  Check.Same(Result(g, "2*(3+4)"), "14", "no space");
+  Check.Same(Check.Result(g, "1+2"), "Sum(Product(Factor(Number'1')) AddOp'+' Product(Factor(Number'2')))", "the tree")
+END TestValues;
+
+PROCEDURE TestProblems*;
+VAR g: Peg.Grammar;
+BEGIN
+  Check.Compiled(Grammars.Arithmetic, g);
+  Check.Same(Result(g, ""), "1:1: expected Product", "nothing");
+  Check.Same(Result(g, "2 * "), "1:5: expected Factor", "missing");
+  Check.Same(Result(g, "2 * )"), "1:5: expected Factor", "missing");
+  Check.Same(Result(g, "(1 + 2"), "1:7: expected [0-9], MulOp, AddOp or \")\"", "open");
+  Check.Same(Result(g, "1 2"), "1:3: expected MulOp, AddOp or the end", "two numbers");
+  Check.Same(Result(g, "1 +\n2"), "1:4: expected Product", "line feed")
+END TestProblems;
+
+(* Random expressions, small enough for INTEGER, with a value that is known while they are written. *)
+PROCEDURE TestRandom*;
+VAR g: Peg.Grammar; seed, k, value: INTEGER; s: STRING;
+
+  PROCEDURE Sum(depth: INTEGER; VAR value: INTEGER);
+  VAR k, n, x: INTEGER; minus: BOOLEAN;
+
+    PROCEDURE Product(VAR value: INTEGER);
+    VAR k, n, x: INTEGER;
+
+      PROCEDURE Factor(VAR value: INTEGER);
+      BEGIN
+        IF (depth > 0) & (Check.Random(seed, 3) = 0) THEN s := s + "( "; Sum(depth - 1, value); s := s + ")"
+        ELSE value := Check.Random(seed, 3); s := s + Out.IntText(value) END;
+        IF Check.Random(seed, 2) = 0 THEN s := s + " " END
+      END Factor;
+
+    BEGIN
+      Factor(value); n := Check.Random(seed, 3);
+      FOR k := 1 TO n DO s := s + "*"; Factor(x); value := value * x END
+    END Product;
+
+  BEGIN
+    Product(value); n := Check.Random(seed, 3);
+    FOR k := 1 TO n DO
+      minus := Check.Random(seed, 2) = 0;
+      IF minus THEN s := s + "- " ELSE s := s + "+" END;
+      Product(x); IF minus THEN value := value - x ELSE value := value + x END
+    END
+  END Sum;
+
+BEGIN
+  Check.Compiled(Grammars.Arithmetic, g); seed := 31;
+  FOR k := 1 TO 2000 DO s := ""; Sum(2, value); Check.Same(Result(g, s), Out.IntText(value), s) END
+END TestRandom;
+
+END Formats.ArithmeticTest.

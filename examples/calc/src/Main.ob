@@ -1,0 +1,10 @@
+MODULE Main;
+(* calc "2*(3+4)" prints 14. Each argument is an expression. *)
+IMPORT Calc, Console := IO.Console, Host;
+
+PROCEDURE main(): INTEGER;
+VAR i, ignored: INTEGER;
+BEGIN FOR i := 1 TO Host.ArgCount() - 1 DO ignored := Console.PrintLine(Calc.Result(Host.Arg(i))) END
+RETURN 0 END main;
+
+END Main.

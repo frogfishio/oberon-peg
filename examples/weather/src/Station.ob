@@ -1,0 +1,40 @@
+MODULE Station;
+(* What the program wants to work with, and the format it gets. *)
+IMPORT Faults, Readings, Text;
+
+CONST
+  Sample* = """
+    ~STN 0417 "Harbour, north"
+    @2026-12-30T23:50 T=-3.5C RH=81% W=NNW/12
+    @2026-12-31T00:00 T=-3.9C RH=-- W=N/9
+    !ERR 17 battery low
+    ~END 2
+
+    """;
+
+TYPE
+  Report* = RECORD
+    station*: INTEGER; name*: STRING;
+    readings*: Readings.List; faults*: Faults.List;
+    count*: INTEGER
+  END;
+
+PROCEDURE Close*(VAR r: Report);
+BEGIN Readings.Close(r.readings); Faults.Close(r.faults)
+END Close;
+
+(* Everything in it, to compare. *)
+PROCEDURE Shown*(r: Report): STRING;
+VAR s: STRING; i, tenths: INTEGER; x: Readings.Item; f: Faults.Item;
+BEGIN
+  s := Text.FromInt(r.station) + "|" + r.name + "|" + Text.FromInt(r.count) + "\n";
+  FOR i := 0 TO Readings.Count(r.readings) - 1 DO
+    Readings.Get(r.readings, i, x); tenths := FLOOR(x.temp * 10.0 + 0.5);
+    s := s + x.day + "|" + Text.FromInt(x.minute) + "|" + Text.FromInt(tenths) + "|";
+    IF x.noHumidity THEN s := s + "none" ELSE s := s + Text.FromInt(x.humidity) END;
+    s := s + "|" + x.wind + "|" + Text.FromInt(x.speed) + "\n"
+  END;
+  FOR i := 0 TO Faults.Count(r.faults) - 1 DO Faults.Get(r.faults, i, f); s := s + "fault " + Text.FromInt(f.code) + "|" + f.text + "\n" END
+RETURN s END Shown;
+
+END Station.

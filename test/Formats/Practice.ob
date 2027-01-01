@@ -1,0 +1,165 @@
+MODULE Formats.PracticeTest;
+(* Three formats from practice, with invented contents: a GPS sentence with a check sum, a bank statement whose sums must agree, and a
+   web server's log. *)
+IMPORT Check, Out, Peg;
+
+CONST
+  Gps = """
+  Log      <- Sentence*
+  Sentence <- '$' (Fix / other) '*' sum:(hex hex) '\r'? '\n'     -> CheckSum
+  Fix      <- [A-Z] [A-Z] 'GGA,' time:digits ('.' digits)? ',' (Latitude ',' Longitude / ',,,') ',' quality:[0-9] ',' other -> AddFix
+  Latitude  <- degrees:([0-9] [0-9]) minutes:decimal ',' side:[NS]          -> AddAngle
+  Longitude <- degrees:([0-9] [0-9] [0-9]) minutes:decimal ',' side:[EW]    -> AddAngle
+  other    <- [^*$\r\n]*
+  decimal  <- digits '.' digits
+  digits   <- [0-9]+
+  hex      <- [0-9A-F]
+  """::raw;
+
+  Statement = """
+  Statement <- ':20:' line ':25:' account:[^\n]+ '\n' (':28C:' line)? Opening Entry* Closing '-'? '\n'?   -> Done
+  Opening   <- ':60F:' Balance '\n'              -> Begin
+  Closing   <- ':62F:' Balance '\n'              -> Compare
+  Balance   <- side:[CD] date:six currency:([A-Z] [A-Z] [A-Z]) amount -> SetAmount
+  Entry     <- Movement (':86:' text:([^\n]* ('\n' ![:\-] [^\n]+)*) '\n')?    -> AddEntry
+  Movement  <- ':61:' date:six ([0-9] [0-9] [0-9] [0-9])? side:[CD] [A-Z]? amount line    -> SetAmount
+  amount    <- whole:[0-9]+ ',' (cents:([0-9] [0-9]?))?
+  six       <- [0-9] [0-9] [0-9] [0-9] [0-9] [0-9]
+  line      <- [^\n]* '\n'
+  """::raw;
+
+  Access = """
+  Log     <- Line*
+  Line    <- host:word ' ' word ' ' user:word ' [' time:[^\]\n]+ '] "' method:[A-Z]+ ' ' path:(quoted) '" '
+             status:([0-9] [0-9] [0-9]) ' ' (size:[0-9]+ / '-') (' "' quoted '" "' agent:(quoted) '"')? '\n'    -> AddLine
+  quoted  <- ('\\' . / [^"\\\n])*
+  word    <- [^ \n]+
+  """::raw;
+
+TYPE Collected = RECORD (Peg.State) log: STRING; cents, sum: INTEGER; currency: STRING END;
+
+PROCEDURE Run(r: Peg.Reader; text, want: STRING);
+VAR s: Collected; problem: STRING;
+BEGIN
+  IF Peg.Read(r, text, s, problem) THEN problem := s.log END;
+  Check.Same(problem, want, text)
+END Run;
+
+(* ---- NMEA 0183 ---- *)
+
+PROCEDURE HexValue(c: CHAR): INTEGER;
+VAR x: INTEGER;
+BEGIN IF c <= "9" THEN x := ORD(c) - ORD("0") ELSE x := ORD(c) - ORD("A") + 10 END
+RETURN x END HexValue;
+
+PROCEDURE CheckSum(VAR s: Peg.State; VAR m: Peg.Match);
+VAR all, sum: STRING; i, x: INTEGER;
+BEGIN
+  all := Peg.Matched(m); i := 1; Peg.GetText(m, "sum", sum);
+  WHILE all[i] # "*" DO x := ORD(BITS(x) / BITS(ORD(all[i]))); INC(i) END;
+  IF x # 16 * HexValue(sum[0]) + HexValue(sum[1]) THEN Peg.Refuse(m, "sum", "the check sum is wrong") END
+END CheckSum;
+
+PROCEDURE AddAngle(VAR s: Peg.State; VAR m: Peg.Match);
+VAR degrees: INTEGER; minutes: REAL; side: STRING;
+BEGIN
+  Peg.GetInt(m, "degrees", degrees); Peg.GetReal(m, "minutes", minutes); Peg.GetText(m, "side", side);
+  CASE s OF Collected: s.log := s.log + side + Out.IntText(FLOOR((FLT(degrees) + minutes / 60.0) * 10000.0 + 0.5)) + " " END
+END AddAngle;
+
+PROCEDURE AddFix(VAR s: Peg.State; VAR m: Peg.Match);
+VAR time, quality: INTEGER;
+BEGIN
+  Peg.GetInt(m, "time", time); Peg.GetInt(m, "quality", quality);
+  CASE s OF Collected: s.log := s.log + "at " + Out.IntText(time) + " quality " + Out.IntText(quality) + "\n" END
+END AddFix;
+
+PROCEDURE TestGps*;
+CONST Good = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n";
+VAR g: Peg.Grammar; r: Peg.Reader;
+BEGIN
+  Check.Compiled(Gps, g); Peg.PrepareCompiled(r, g);
+  Peg.On(r, "CheckSum", CheckSum); Peg.On(r, "AddFix", AddFix); Peg.On(r, "AddAngle", AddAngle);
+  Run(r, Good, "N481173 E115167 at 123519 quality 1\n");
+  Run(r, Good + "$GPXXX,A*22\n", "N481173 E115167 at 123519 quality 1\n");      (* a sentence that nobody needs *)
+  Run(r, Good + "$GPXXX,A*23\n", "2:10: the check sum is wrong");
+  Run(r, "$GPGGA,123519,4807.038,N\n", "1:25: expected \",\" or \"*\"")
+END TestGps;
+
+(* ---- SWIFT MT940 ---- *)
+
+(* 12,5 is twelve and a half, and 12, is twelve. *)
+PROCEDURE SetAmount(VAR s: Peg.State; VAR m: Peg.Match);
+VAR whole, x: INTEGER; cents, side: STRING;
+BEGIN
+  Peg.GetInt(m, "whole", whole); Peg.GetText(m, "cents", cents); Peg.GetText(m, "side", side);
+  IF whole > 1000000000000 THEN Peg.Refuse(m, "whole", "this amount is too large") END;
+  IF Peg.Good(m) THEN
+    x := 100 * whole;
+    IF LEN(cents) > 0 THEN x := x + 10 * HexValue(cents[0]) END;
+    IF LEN(cents) > 1 THEN x := x + HexValue(cents[1]) END;
+    IF side = "D" THEN x := -x END;
+    CASE s OF Collected: s.cents := x; IF Peg.Has(m, "currency") THEN Peg.GetText(m, "currency", s.currency) END END   (* only a balance has one *)
+  END
+END SetAmount;
+
+PROCEDURE Begin(VAR s: Peg.State; VAR m: Peg.Match);
+BEGIN CASE s OF Collected: s.sum := s.cents END
+END Begin;
+
+PROCEDURE AddEntry(VAR s: Peg.State; VAR m: Peg.Match);
+VAR text: STRING;
+BEGIN
+  Peg.GetText(m, "text", text);
+  CASE s OF Collected: s.sum := s.sum + s.cents; s.log := s.log + Out.IntText(s.cents) + " " + text + "\n" END
+END AddEntry;
+
+PROCEDURE Compare(VAR s: Peg.State; VAR m: Peg.Match);
+BEGIN
+  CASE s OF Collected:
+    IF s.cents # s.sum THEN Peg.Refuse(m, "", "the closing balance should be " + Out.IntText(s.sum) + " cents") END
+  END
+END Compare;
+
+PROCEDURE Done(VAR s: Peg.State; VAR m: Peg.Match);
+VAR account: STRING;
+BEGIN Peg.GetText(m, "account", account); CASE s OF Collected: s.log := account + " " + s.currency + "\n" + s.log END
+END Done;
+
+PROCEDURE TestStatement*;
+CONST Head = ":20:REF1\n:25:TESTBANK/0001\n:28C:1/1\n:60F:C261230EUR1234,56\n";
+      Entries = ":61:2612311231D12,5NTRFNONREF\n:86:Coffee beans\nand filters\n:61:261231C100,NTRFNONREF\n";
+VAR g: Peg.Grammar; r: Peg.Reader;
+BEGIN
+  Check.Compiled(Statement, g); Peg.PrepareCompiled(r, g);
+  Peg.On(r, "Done", Done); Peg.On(r, "Begin", Begin); Peg.On(r, "Compare", Compare);
+  Peg.On(r, "SetAmount", SetAmount); Peg.On(r, "AddEntry", AddEntry);
+  Run(r, Head + Entries + ":62F:C261231EUR1322,06\n-", "TESTBANK/0001 EUR\n-1250 Coffee beans\nand filters\n10000 \n");
+  Run(r, Head + Entries + ":62F:C261231EUR1322,07\n-", "9:1: the closing balance should be 132206 cents");
+  Run(r, Head + ":61:2612311231X12,5NTRF\n", "5:15: expected [CD]")
+END TestStatement;
+
+(* ---- The combined log format ---- *)
+
+PROCEDURE AddLine(VAR s: Peg.State; VAR m: Peg.Match);
+VAR host, path, agent: STRING; status, size: INTEGER;
+BEGIN
+  size := -1;
+  Peg.GetText(m, "host", host); Peg.GetText(m, "path", path); Peg.GetText(m, "agent", agent);
+  Peg.GetInt(m, "status", status); Peg.GetInt(m, "size", size);
+  CASE s OF Collected:
+    s.log := s.log + host + "|" + path + "|" + Out.IntText(status) + "|" + Out.IntText(size) + "|" + agent + "\n"
+  END
+END AddLine;
+
+PROCEDURE TestAccess*;
+CONST One = "192.0.2.7 - - [31/Dec/2026:23:59:01 +0000] \"GET /a?b=\\\"c HTTP/1.1\" 200 5120 \"-\" \"Test/1.0\"\n";
+      Two = "2001:db8::1 - ann [01/Jan/2027:00:00:02 +0000] \"HEAD / HTTP/1.1\" 304 -\n";
+VAR g: Peg.Grammar; r: Peg.Reader;
+BEGIN
+  Check.Compiled(Access, g); Peg.PrepareCompiled(r, g); Peg.On(r, "AddLine", AddLine);
+  Run(r, One + Two, "192.0.2.7|/a?b=\\\"c HTTP/1.1|200|5120|Test/1.0\n2001:db8::1|/ HTTP/1.1|304|-1|\n");
+  Run(r, Two + "192.0.2.7 - - [x] \"GET / HTTP/1.1\" 20 1\n", "2:38: expected [0-9]")
+END TestAccess;
+
+END Formats.PracticeTest.

@@ -1,0 +1,54 @@
+MODULE WeatherTest;
+IMPORT ByProcedures, ByRecords, Console := IO.Console, Station;
+
+(* A failure prints both sides before it ends the program. *)
+PROCEDURE Same(got, want, what: STRING);
+VAR ignored: INTEGER;
+BEGIN
+  IF got # want THEN ignored := Console.PrintLine("for  " + what + "\ngot  " + got + "\nwant " + want); ASSERT(FALSE) END
+END Same;
+
+(* Both ways must give the same report, and the same words for the same mistake. *)
+PROCEDURE Both(text, want: STRING);
+BEGIN
+  Same(ByProcedures.Result(text), want, "procedures: " + text);
+  Same(ByRecords.Result(text), want, "records: " + text)
+END Both;
+
+(* The sample with one part exchanged. *)
+PROCEDURE With(old, new: STRING): STRING;
+VAR s, r: STRING; i, k, at: INTEGER;
+BEGIN
+  s := Station.Sample; at := -1;
+  FOR i := 0 TO LEN(s) - LEN(old) DO
+    k := 0; WHILE (k < LEN(old)) & (s[i + k] = old[k]) DO INC(k) END;
+    IF (k = LEN(old)) & (at < 0) THEN at := i END
+  END;
+  ASSERT(at >= 0);
+  FOR i := 0 TO at - 1 DO r := r + STR(s[i]) END;
+  r := r + new;
+  FOR i := at + LEN(old) TO LEN(s) - 1 DO r := r + STR(s[i]) END
+RETURN r END With;
+
+PROCEDURE TestSample*;
+CONST First = "2026-12-30|1430|-35|81|NNW|12\n"; Second = "2026-12-31|0|-39|none|N|9\n";
+BEGIN
+  Both(Station.Sample, "417|Harbour, north|2\n" + First + Second + "fault 17|battery low\n");
+  Both("~STN 1 \"\"\n~END 0", "1||0\n");
+  Both(With("-3.9C", "12C"), "417|Harbour, north|2\n" + First + "2026-12-31|0|120|none|N|9\nfault 17|battery low\n");
+  Both(With("-3.5C", "-3.1234567890123456C"), "417|Harbour, north|2\n2026-12-30|1430|-31|81|NNW|12\n" + Second + "fault 17|battery low\n")
+END TestSample;
+
+PROCEDURE TestMistakes*;
+VAR digits: STRING; i: INTEGER;
+BEGIN
+  Both(With("RH=81%", "RH=81"), "2:32: expected [0-9] or \"%\"");                      (* the format *)
+  Both(With("T00:00", "T24:00"), "3:13: there is no such time");                        (* a procedure refuses *)
+  Both(With("END 2", "END 3"), "5:6: the station sent 3 readings, but 2 are here");
+  Both(With("N/9", "N/99999999999999999999"), "3:37: speed: \"99999999999999999999\" is not a whole number in the range of 64 bits");
+  digits := "1"; FOR i := 1 TO 400 DO digits := digits + "0" END;
+  Both(With("-3.5C", digits + "C"), "2:21: temp: this is not a number in the range of REAL");
+  Both(With("T00:00", "T24:00") + "x", "6:1: expected the end")                         (* no action runs before all has matched *)
+END TestMistakes;
+
+END WeatherTest.

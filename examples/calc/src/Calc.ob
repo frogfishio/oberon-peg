@@ -1,0 +1,52 @@
+MODULE Calc;
+(* A calculator for whole numbers, with a walk through the tree. *)
+IMPORT Peg, Text;
+
+CONST
+  Format = """
+    Sum     <- Product (AddOp space Product)*
+    Product <- Factor (MulOp space Factor)*
+    Factor  <- Number space / '(' space Sum ')' space
+    AddOp   <- [-+]
+    MulOp   <- [*/]
+    Number  <- [0-9]+
+    space   <- [ \t]*
+    """::raw;
+
+(* A problem that no grammar can see, with its place. *)
+PROCEDURE Complain(t: Peg.Tree; n: INTEGER; why: STRING; VAR problem: STRING);
+BEGIN problem := Text.FromInt(Peg.Line(t, n)) + ":" + Text.FromInt(Peg.Column(t, n)) + ": " + why
+END Complain;
+
+(* The value of a node. Inside a Sum and a Product numbers and signs take turns. *)
+PROCEDURE Value(t: Peg.Tree; n: INTEGER; VAR problem: STRING): INTEGER;
+VAR part, x, y: INTEGER; op: STRING;
+BEGIN
+  IF Peg.Is(t, n, "Number") THEN
+    IF ~Peg.Int(t, n, x) THEN Complain(t, n, "this number is too large", problem) END
+  ELSE
+    part := Peg.First(t, n); x := Value(t, part, problem); part := Peg.Next(t, part);
+    WHILE (part # Peg.None) & (problem = "") DO
+      op := Peg.Text(t, part); part := Peg.Next(t, part);
+      y := Value(t, part, problem);
+      IF problem # "" THEN
+      ELSIF op = "+" THEN x := x + y
+      ELSIF op = "-" THEN x := x - y
+      ELSIF op = "*" THEN x := x * y
+      ELSIF y = 0 THEN Complain(t, part, "this is zero", problem)
+      ELSE x := x DIV y END;
+      part := Peg.Next(t, part)
+    END
+  END
+RETURN x END Value;
+
+(** The value of an expression such as 2*(3+4) as text, or what is wrong with it. A result beyond 64 bits ends the program. *)
+PROCEDURE Result*(text: STRING): STRING;
+VAR g: Peg.Grammar; t: Peg.Tree; at, x: INTEGER; problem: STRING;
+BEGIN
+  ASSERT(Peg.Compile(Format, g, at) = Peg.Ok);
+  IF ~Peg.Parse(g, text, t) THEN problem := Peg.Problem(t)
+  ELSE x := Value(t, Peg.Root, problem); IF problem = "" THEN problem := Text.FromInt(x) END END
+RETURN problem END Result;
+
+END Calc.

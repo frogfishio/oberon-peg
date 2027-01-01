@@ -1,0 +1,219 @@
+(* Wrong, damaged and large grammars. *)
+MODULE Peg.ReaderTest;
+IMPORT Check, Grammars, Out, Peg;
+
+CONST Own = """
+  Grammar <- space Rule+
+  Rule    <- Name '<-' space Choice (goes (goes)?)?
+  goes    <- '->' space Kept ('.' Kept)* space !'<-'
+  Choice  <- Seq ('/' space Seq)*
+  Seq     <- Item+
+  Item    <- (Kept ':' space / [&!] space)? Primary ([*+?] space)?
+  Kept    <- [A-Za-z] [A-Za-z0-9]*
+  Primary <- Name !'<-' / Text / Set / '.' space / '(' space Choice ')' space
+  Name    <- [A-Za-z] [A-Za-z0-9]* space
+  Text    <- ("'" (!"'" char)+ "'" / '"' (!'"' char)+ '"') space
+  Set     <- '[' '^'? (!']' char)+ ']' space
+  char    <- '\\' ('u{' [0-9A-Fa-f]+ '}' / [nrt0\\'"\[\]\-^]) / [^\\\n]
+  space   <- ([ \t\r\n] / '#' [^\n]*)*
+  """::raw;
+
+PROCEDURE Wrong(source, want: STRING);
+VAR g: Peg.Grammar; t: Peg.Tree; at, status: INTEGER;
+BEGIN
+  Check.Same(Peg.Explain(source), want, source);
+  status := Peg.Compile(source, g, at); ASSERT((status = Peg.BadGrammar) & (at >= 0) & (at <= LEN(source)));
+  ASSERT(~Peg.Parse(g, "", t) & (Peg.Status(t) = Peg.NoGrammar))   (* a wrong grammar leaves none behind *)
+END Wrong;
+
+(* The compiler will point at these places, so they are exact: `at` characters before the mistake, line and column from 1. The sources
+   hold a character beyond 16 bits before the mistake, and the second time a comment with two such characters stands before all. *)
+PROCEDURE TestForeign*;
+
+  PROCEDURE Points(source: STRING; at: INTEGER; want: STRING);
+  CONST Before = "# \u{20AC}\u{1F600}\n";
+  VAR g: Peg.Grammar; place: INTEGER;
+  BEGIN
+    Wrong(source, "1:" + Out.IntText(at + 1) + ": " + want); ASSERT(Peg.Compile(source, g, place) = Peg.BadGrammar);
+    Check.Equal(place, at, source);
+    Wrong(Before + source, "2:" + Out.IntText(at + 1) + ": " + want); ASSERT(Peg.Compile(Before + source, g, place) = Peg.BadGrammar);
+    Check.Equal(place, LEN(Before) + at, Before + source)
+  END Points;
+
+BEGIN
+  Points("my_rule <- 'a'", 2, "the name of a rule has only letters and digits");
+  Points("A <- '\u{1F600}' -> B my_rule <- 'a'", 16, "the name of a rule has only letters and digits");
+  Points("A <- '\u{1F600}' | 'b'", 9, "write / between two choices");
+  Points("A <- ('\u{1F600}' | 'b')", 10, "write / between two choices");
+  Points("A <- '\u{1F600}';", 8, "leave out the ; because a rule ends where the next one begins");
+  Points("A <- '\u{1F600}' x : 'a'", 11, "write name:e to keep a part, without a space before the :");
+  Points("A <- '\u{1F600}'{3}", 8, "there is no count such as {3}. Write the part as often as it must stand there")
+END TestForeign;
+
+PROCEDURE TestSyntax*;
+BEGIN
+  Wrong("", "1:1: the grammar has no rule");
+  Wrong("# only this", "1:12: the grammar has no rule");
+  Wrong("A", "1:1: a rule begins with its name and <-");
+  Wrong("A = 'a'", "1:1: a rule begins with its name and <-");
+  Wrong("'a'", "1:1: this has no meaning here");
+  Wrong("A <- 'a' )", "1:10: this ) closes nothing");
+  Wrong("A <- ('a'", "1:6: this ( is never closed");
+  Wrong("A <-", "1:5: something to match must stand here. Use ? to make a part optional");
+  Wrong("A <- 'a' /", "1:11: something to match must stand here. Use ? to make a part optional");
+  Wrong("A <- \nB <- 'b'", "2:1: something to match must stand here. Use ? to make a part optional");
+  Wrong("A <- ()", "1:7: something to match must stand here. Use ? to make a part optional");
+  Wrong("A <- *", "1:6: there is nothing before this to repeat");
+  Wrong("A <- 'a'+*", "1:10: only one of * + ? may follow. Use parentheses for more");
+  Wrong("A <- !", "1:7: something to match must follow & or !");
+  Wrong("A <- 'a", "1:6: this text has no closing quote");
+  Wrong("A <- 'a\n'", "1:6: this text has no closing quote");
+  Wrong("A <- ''", "1:6: an empty text matches everywhere. Use ? to make something optional");
+  Wrong("A <- [a", "1:6: this set has no closing ]");
+  Wrong("A <- []", "1:6: an empty set matches nothing");
+  Wrong("A <- [z-a]", "1:7: this range runs backwards");
+  Wrong("A <- [a-c-e]", "1:10: write \\- for a hyphen inside a set");
+  Wrong("A <- [^\\0-\\u{10FFFF}]", "1:6: this set leaves no character");
+  Wrong("A <- '\\d'", "1:7: unknown escape. There are \\n \\r \\t \\0 \\\\ \\' \\\" \\[ \\] \\- \\^ and \\u{20AC}");
+  Wrong("A <- '\\u{D800}'", "1:7: \\u{...} needs the number of a character, 1 to 6 hexadecimal digits");
+  Wrong("A <- '\\u{}'", "1:7: \\u{...} needs the number of a character, 1 to 6 hexadecimal digits");
+  Wrong("A <- '\\u{1234567}'", "1:7: \\u{...} needs the number of a character, 1 to 6 hexadecimal digits");
+  Wrong("A <- '\\", "1:7: unknown escape. There are \\n \\r \\t \\0 \\\\ \\' \\\" \\[ \\] \\- \\^ and \\u{20AC}");
+  Wrong("A <- a_b", "1:7: the name of a rule has only letters and digits")
+END TestSyntax;
+
+PROCEDURE TestRules*;
+CONST Never = ", so it would never end. Write a repetition, such as Sum <- Term ('+' Term)*";
+BEGIN
+  Wrong("Sum <- Prodct\nProduct <- 'a'", "1:8: there is no rule Prodct");
+  Wrong("A <- B\nB <- 'b'\nB <- 'c'", "3:1: there is already a rule B");
+  Wrong("A <- 'a'\nB <- 'b'", "2:1: the rule B is never used. Put # before it to keep it for later");
+  Wrong("A <- 'a'\nB <- C\nC <- 'x' B?", "2:1: the rule B is never used. Put # before it to keep it for later");
+  Wrong("A <- A 'a' / 'b'", "1:6: the rule A begins with itself" + Never);
+  Wrong("Sum <- Sum '+' Product / Product\nProduct <- 'a'", "1:8: the rule Sum begins with itself" + Never);
+  Wrong("A <- B\nB <- 'x'? C\nC <- !'y' A", "3:11: the rule A begins with itself through B, C" + Never);
+  Wrong("A <- 'a' B\nB <- space B / 'b'\nspace <- ' '*", "2:12: the rule B begins with itself" + Never);
+  Wrong("A <- &A 'a'", "1:7: the rule A begins with itself" + Never)
+END TestRules;
+
+PROCEDURE TestLoopsAndChoices*;
+CONST Hidden = "this choice is never reached, because one before it already takes its beginning";
+      Sure = "this choice is never reached, because one before it never fails";
+      Loop = "what is repeated here can match nothing, so it would never end";
+BEGIN
+  Wrong("A <- ('a'*)*", "1:12: " + Loop);
+  Wrong("A <- (space)+\nspace <- ' '*", "1:13: " + Loop);
+  Wrong("A <- (!'a')*", "1:12: " + Loop);
+  Wrong("A <- ('a'? 'b'?)*", "1:17: " + Loop);
+  Wrong("A <- 'b' !'a'*", "1:10: what follows ! never fails, so this never matches");
+  Wrong("A <- 'a'* / 'b'", "1:13: " + Sure);
+  Wrong("A <- B / 'b'\nB <- 'a'?", "1:10: " + Sure);
+  Wrong("A <- '<' / '<='", "1:12: " + Hidden);
+  Wrong("A <- 'x' / [a-z] / 'if' 'y'", "1:20: " + Hidden);
+  Wrong("A <- . / 'if'", "1:10: " + Hidden);
+  Wrong("A <- 'a' / 'b' / 'a'+", "1:18: " + Hidden);
+  Check.Gives("A <- '<=' / '<'", "<", "A'<'");
+  Check.Gives("A <- '<' !'=' / '<='", "<=", "A'<='");
+  (* Not found, as README.md says: the second choice is dead. *)
+  Check.Gives("A <- Year / Full\nYear <- [0-9]+\nFull <- [0-9]+ '-' [0-9]+", "20-12", "1:3: expected [0-9] or the end")
+END TestLoopsAndChoices;
+
+PROCEDURE Children(t: Peg.Tree; n: INTEGER): INTEGER;
+VAR k, count: INTEGER;
+BEGIN k := Peg.First(t, n); WHILE k # Peg.None DO INC(count); k := Peg.Next(t, k) END
+RETURN count END Children;
+
+(* The grammar of grammars reads itself, and says the same as the reader for others. *)
+PROCEDURE TestItself*;
+VAR g: Peg.Grammar; t: Peg.Tree;
+BEGIN
+  Check.Compiled(Own, g);
+  IF ~Peg.Parse(g, Own, t) THEN Check.Same(Peg.Problem(t), "", "itself") END;
+  Check.Equal(Children(t, Peg.Root), 13, "its rules")
+END TestItself;
+
+PROCEDURE Part(s: STRING; from, to: INTEGER): STRING;
+VAR r: STRING; i: INTEGER;
+BEGIN FOR i := from TO to - 1 DO r := r + STR(s[i]) END
+RETURN r END Part;
+
+PROCEDURE Contains(s, part: STRING): BOOLEAN;
+VAR i, k: INTEGER;
+BEGIN
+  WHILE (k < LEN(part)) & (i + LEN(part) <= LEN(s)) DO
+    k := 0; WHILE (k < LEN(part)) & (s[i + k] = part[k]) DO INC(k) END; INC(i)
+  END
+RETURN k = LEN(part) END Contains;
+
+(* Damaged grammars. The reader and the grammar of grammars must agree on what is written correctly, and nothing may trap. *)
+PROCEDURE TestDamaged*;
+CONST Letters = "aB >:<-/()[]^*+?&!.'\"\\#\n-nu{}0";
+      Arrows = "Log <- (rows:Row '|')* -> M.Log -> Check\nRow <- id:[0-9]+ ' ' (what:word)? ';' -> Rows.Item\nword <- [a-z]+\n";
+VAR g, own: Peg.Grammar; t, ignored: Peg.Tree; seed, k, at, m, good, other, bad: INTEGER; s, why: STRING; ok: BOOLEAN;
+BEGIN
+  Check.Compiled(Own, own); seed := 5;
+  FOR k := 1 TO 2000 DO
+    CASE k MOD 4 OF 0: s := Grammars.Arithmetic | 1: s := Grammars.Csv | 2: s := Grammars.Ini | 3: s := Arrows END;
+    FOR m := 0 TO Check.Random(seed, 2) DO
+      at := Check.Random(seed, LEN(s));
+      s := Part(s, 0, at) + STR(Letters[Check.Random(seed, LEN(Letters))]) + Part(s, at + Check.Random(seed, 2), LEN(s))
+    END;
+    why := Peg.Explain(s); ok := Peg.Parse(own, s, t);
+    IF why = "" THEN
+      INC(good); IF ~ok THEN Check.Same(Peg.Problem(t), "", s) END;
+      ASSERT(Peg.Compile(s, g, at) = Peg.Ok); ok := Peg.Parse(g, "a = 1\n(2),\"b\"", ignored);
+      ASSERT(ok = (Peg.Problem(ignored) = ""))
+    ELSIF ok THEN   (* written correctly, but wrong *)
+      INC(other);
+      IF ~(Contains(why, "never") OR Contains(why, "there is no rule") OR Contains(why, "already") OR Contains(why, "backwards")
+           OR Contains(why, "hyphen") OR Contains(why, "leaves no") OR Contains(why, "write (name")) THEN Check.Same(why, "the other judge disagrees", s) END
+    ELSE INC(bad) END
+  END;
+  ASSERT((good > 50) & (other > 50) & (bad > 50))
+END TestDamaged;
+
+PROCEDURE TestGrammarLimits*;
+VAR g: Peg.Grammar; at: INTEGER;
+BEGIN
+  ASSERT(Peg.Compile("A <- 'a'" + Check.Times(" ", 40000), g, at) = Peg.TooLarge);
+  ASSERT(Peg.Compile("A <- 'a'" + Check.Times(".", 9000), g, at) = Peg.TooLarge);
+  ASSERT(Peg.Compile("A <- " + Check.Times("(", 101) + "'a'" + Check.Times(")", 101), g, at) = Peg.TooLarge);
+  ASSERT(Peg.Compile("A <- " + Check.Times("(", 100) + "'a'" + Check.Times(")", 100), g, at) = Peg.Ok);
+  ASSERT(Peg.Compile("A <- " + Check.Times("(", 90) + "'a'" + Check.Times(")+", 90), g, at) = Peg.Ok);
+  ASSERT(Peg.Compile("A <- 'a'" + Check.Times(".", 8000), g, at) = Peg.Ok)
+END TestGrammarLimits;
+
+(* The other limits of a grammar: what fits exactly, and one more. *)
+PROCEDURE TestCounts*;
+
+  PROCEDURE Judge(fits, over, why: STRING);
+  VAR g: Peg.Grammar; at: INTEGER;
+  BEGIN
+    Check.Same(Peg.Explain(fits), "", why); ASSERT(Peg.Compile(over, g, at) = Peg.TooLarge);
+    IF ~Contains(Peg.Explain(over), why) THEN Check.Same(Peg.Explain(over), why, "the limit") END
+  END Judge;
+
+  (* R1 <- 'x' R2 and so on, n rules. Each goes to a name of its own if `arrow` is TRUE. *)
+  PROCEDURE Chain(n: INTEGER; arrow: BOOLEAN): STRING;
+  VAR s: STRING; i: INTEGER;
+  BEGIN
+    FOR i := 1 TO n DO
+      s := s + "R" + Out.IntText(i) + " <- 'x'"; IF i < n THEN s := s + " R" + Out.IntText(i + 1) END;
+      IF arrow THEN s := s + " -> N" + Out.IntText(i) END; s := s + "\n"
+    END
+  RETURN s END Chain;
+
+  (* A set of n characters, none beside another. *)
+  PROCEDURE Apart(n: INTEGER): STRING;
+  VAR s: STRING; i: INTEGER;
+  BEGIN s := "A <- ["; FOR i := 1 TO n DO s := s + STR(CHR(1000 + 2 * i)) END
+  RETURN s + "]" END Apart;
+
+BEGIN
+  Judge(Chain(1000, FALSE), Chain(1001, FALSE), "this grammar has too many rules");
+  Judge(Chain(64, TRUE), Chain(65, TRUE), "this grammar goes to too many names");
+  Judge(Apart(256), Apart(257), "this set has too many ranges");
+  Judge("A <- " + Check.Times("k:'x' ", 2000), "A <- " + Check.Times("k:'x' ", 2001), "this grammar keeps too many parts")
+END TestCounts;
+
+END Peg.ReaderTest.

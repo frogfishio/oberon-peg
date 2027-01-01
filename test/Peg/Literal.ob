@@ -1,0 +1,59 @@
+(* What the code of a later literal `::peg` rests on. These calls keep their names, parameters and meaning. A change here needs the word
+   of the compiler. That the reader of grammars stays apart from the actions is checked by test.sh. *)
+MODULE Peg.LiteralTest;
+IMPORT Check, Host, Peg;
+
+TYPE
+  Walk = PROCEDURE (tree: Peg.Tree; node: INTEGER): INTEGER;
+  Get = PROCEDURE (VAR m: Peg.Match; name: STRING; VAR x: STRING);
+  GetNumber = PROCEDURE (VAR m: Peg.Match; name: STRING; VAR x: INTEGER);
+  GetMeasure = PROCEDURE (VAR m: Peg.Match; name: STRING; VAR x: REAL);
+  Words = PROCEDURE (m: Peg.Match): STRING;
+
+PROCEDURE TestCalls*;
+VAR
+  parse: PROCEDURE (grammar: Peg.Grammar; text: STRING; VAR tree: Peg.Tree): BOOLEAN; problem: PROCEDURE (tree: Peg.Tree): STRING;
+  first, next, same: Walk; find: PROCEDURE (tree: Peg.Tree; node: INTEGER; name: STRING): INTEGER;
+  is: PROCEDURE (tree: Peg.Tree; node: INTEGER; name: STRING): BOOLEAN;
+  open: PROCEDURE (VAR m: Peg.Match; tree: Peg.Tree); go: PROCEDURE (VAR m: Peg.Match; node: INTEGER);
+  here: PROCEDURE (m: Peg.Match): INTEGER; has: PROCEDURE (m: Peg.Match; name: STRING): BOOLEAN;
+  text: Get; number: GetNumber; measure: GetMeasure; matched, refusal: Words;
+  refuse: PROCEDURE (VAR m: Peg.Match; name, why: STRING); good: PROCEDURE (m: Peg.Match): BOOLEAN;
+  g: Peg.Grammar; t: Peg.Tree; m: Peg.Match; n, x: INTEGER; s: STRING; y: REAL;
+BEGIN
+  parse := Peg.Parse; problem := Peg.Problem; first := Peg.First; next := Peg.Next; same := Peg.NextSame; find := Peg.Find; is := Peg.Is;
+  open := Peg.Open; go := Peg.Go; here := Peg.Here; has := Peg.Has; text := Peg.GetText; number := Peg.GetInt; measure := Peg.GetReal;
+  matched := Peg.Matched; refusal := Peg.Refusal; refuse := Peg.Refuse; good := Peg.Good;
+  Check.Compiled("List <- items:Item (sep items:Item)*\nItem <- n:[0-9]+ (':' r:[0-9.]+)?\nsep <- mark:','", g);
+  ASSERT(~parse(g, "1;", t)); Check.Same(problem(t), "1:2: expected [0-9], \":\", \",\" or the end", "a problem");
+  ASSERT(parse(g, "1:2.5,22", t) & (problem(t) = "") & is(t, Peg.Root, "List"));
+  n := find(t, Peg.Root, "items"); ASSERT(n = first(t, Peg.Root)); ASSERT(is(t, next(t, n), "mark"));
+  open(m, t); ASSERT((here(m) = Peg.Root) & (matched(m) = "1:2.5,22") & good(m) & (refusal(m) = ""));
+  go(m, first(t, n)); number(m, "n", x); measure(m, "r", y); ASSERT((x = 1) & (y = 2.5) & has(m, "r"));
+  n := same(t, n); go(m, first(t, n)); text(m, "n", s); ASSERT((s = "22") & ~has(m, "r") & (here(m) = first(t, n)));
+  s := "as it was"; text(m, "r", s); ASSERT(s = "as it was"); ASSERT(same(t, n) = Peg.None);
+  refuse(m, "n", "no"); refuse(m, "", "too late"); ASSERT(~good(m)); Check.Same(refusal(m), "1:7: no", "the first refusal")
+END TestCalls;
+
+(* The compiler will put a Grammar into a program as a constant. So it is plain data, with exactly these fields. Run the tests in the
+   folder of gritpack.toml. *)
+PROCEDURE TestPlainGrammar*;
+CONST Want = "Grammar*=RECORDcode,parts,rules:BYTES;letters:STRING;arrows:STRINGEND;";
+VAR b: BYTES; i, depth: INTEGER; got: STRING; c: CHAR;
+
+  PROCEDURE Here(part: STRING): BOOLEAN;
+  VAR k: INTEGER;
+  BEGIN WHILE (k < LEN(part)) & (i + k < LEN(b)) & (b[i + k] = ORD(part[k])) DO INC(k) END
+  RETURN k = LEN(part) END Here;
+
+BEGIN
+  b := Host.ReadFile("src/Peg.ob");
+  WHILE ~Here("  Grammar* = RECORD") DO INC(i) END;
+  WHILE LEN(got) < LEN(Want) DO   (* without comments and white space *)
+    IF Here("(*") THEN INC(depth); i := i + 2 ELSIF Here("*)") THEN DEC(depth); i := i + 2
+    ELSE c := CHR(b[i]); IF (depth = 0) & (c > " ") THEN got := got + STR(c) END; INC(i) END
+  END;
+  Check.Same(got, Want, "the fields of a Grammar")
+END TestPlainGrammar;
+
+END Peg.LiteralTest.

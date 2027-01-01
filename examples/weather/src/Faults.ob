@@ -1,0 +1,4 @@
+@hint(derive; provider=Collections.List)
+MODULE Faults;
+TYPE Item* = RECORD code*: INTEGER; text*: STRING END;
+END Faults.

@@ -1,0 +1,53 @@
+MODULE Grammars;
+(* What a `::peg` literal would hold. The library reads these at run time, so the blocks are `::raw`. *)
+CONST
+  Arithmetic* = """
+    Sum     <- Product (AddOp space Product)*
+    Product <- Factor (MulOp space Factor)*
+    Factor  <- Number space / '(' space Sum ')' space
+    AddOp   <- [-+]
+    MulOp   <- [*/]
+    Number  <- [0-9]+
+    space   <- [ \t]*
+    """::raw;
+
+  Json* = """
+    # RFC 8259
+    Json    <- space Value
+    Value   <- (Object / Array / String / Number / True / False / Null) space
+    Object  <- '{' space (Member (',' space Member)*)? '}'
+    Member  <- String space ':' space Value
+    Array   <- '[' space (Value (',' space Value)*)? ']'
+    String  <- '"' (Plain / Escape)* '"'
+    Plain   <- [^"\\\u{0}-\u{1F}]+
+    Escape  <- '\\' (["\\/bfnrt] / 'u' hex hex hex hex)
+    Number  <- '-'? ('0' / [1-9] [0-9]*) ('.' [0-9]+)? ([eE] [-+]? [0-9]+)?
+    True    <- 'true'
+    False   <- 'false'
+    Null    <- 'null'
+    hex     <- [0-9A-Fa-f]
+    space   <- [ \t\n\r]*
+    """::raw;
+
+  Csv* = """
+    # RFC 4180, and lines may also end with a line feed alone
+    Csv     <- (Row newline)* (&. Row)?
+    Row     <- Field (',' Field)*
+    Field   <- '"' Quoted '"' / Plain
+    Quoted  <- ([^"] / '""')*
+    Plain   <- [^",\r\n]*
+    newline <- '\r\n' / '\n'
+    """::raw;
+
+  Ini* = """
+    Ini     <- (Pair / skip)* Section*
+    Section <- '[' Name ']' space end (Pair / skip)*
+    Pair    <- Name space '=' space Value end
+    Name    <- [A-Za-z0-9_.\-]+
+    Value   <- [^\n]*
+    skip    <- space comment? '\n' / space comment / [ \t]+
+    comment <- [;#] [^\n]*
+    end     <- '\n' / !.
+    space   <- [ \t]*
+    """::raw;
+END Grammars.

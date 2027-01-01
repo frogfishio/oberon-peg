@@ -1,0 +1,66 @@
+MODULE Main;
+(* The tests of `test/` as one program, so that Oberon can count what they leave on the heap. `oberon test` finds the same procedures by
+   itself. Each name stands before what its test prints, so a failure says whose it is. An argument picks the names that begin with it.
+   Run it in the folder of README.md. *)
+IMPORT Actions := Peg.ActionsTest, Arithmetic := Formats.ArithmeticTest, Host, Json := Formats.JsonTest, Literal := Peg.LiteralTest,
+  Mistakes := Peg.MistakesTest, Out, Practice := Formats.PracticeTest, Reader := Peg.ReaderTest, ReadmeTest, Tables := Formats.TablesTest,
+  Tree := PegTest;
+
+TYPE Test = PROCEDURE;
+
+VAR ran: INTEGER;
+
+PROCEDURE Run(name: STRING; test: Test);
+VAR only: STRING; i: INTEGER;
+BEGIN
+  IF Host.ArgCount() > 1 THEN only := Host.Arg(1) END;
+  WHILE (i < LEN(only)) & (i < LEN(name)) & (name[i] = only[i]) DO INC(i) END;
+  IF i = LEN(only) THEN Out.String(name + ": "); test; Out.String("ok\n"); INC(ran) END
+END Run;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Run("PegTest.TestMatching", Tree.TestMatching);
+  Run("PegTest.TestFirst", Tree.TestFirst);
+  Run("PegTest.TestControl", Tree.TestControl);
+  Run("PegTest.TestWork", Tree.TestWork);
+  Run("PegTest.TestDepth", Tree.TestDepth);
+  Run("PegTest.TestLong", Tree.TestLong);
+  Run("PegTest.TestInt", Tree.TestInt);
+  Run("Peg.ActionsTest.TestOrder", Actions.TestOrder);
+  Run("Peg.ActionsTest.TestStack", Actions.TestStack);
+  Run("Peg.ActionsTest.TestNotation", Actions.TestNotation);
+  Run("Peg.ActionsTest.TestTwoArrows", Actions.TestTwoArrows);
+  Run("Peg.ActionsTest.TestReal", Actions.TestReal);
+  Run("Peg.MistakesTest.TestGrammar", Mistakes.TestGrammar);
+  Run("Peg.MistakesTest.TestNames", Mistakes.TestNames);
+  Run("Peg.MistakesTest.TestKept", Mistakes.TestKept);
+  Run("Peg.MistakesTest.TestText", Mistakes.TestText);
+  Run("Peg.MistakesTest.TestSlips", Mistakes.TestSlips);
+  Run("Peg.ReaderTest.TestForeign", Reader.TestForeign);
+  Run("Peg.ReaderTest.TestSyntax", Reader.TestSyntax);
+  Run("Peg.ReaderTest.TestRules", Reader.TestRules);
+  Run("Peg.ReaderTest.TestLoopsAndChoices", Reader.TestLoopsAndChoices);
+  Run("Peg.ReaderTest.TestItself", Reader.TestItself);
+  Run("Peg.ReaderTest.TestDamaged", Reader.TestDamaged);
+  Run("Peg.ReaderTest.TestGrammarLimits", Reader.TestGrammarLimits);
+  Run("Peg.ReaderTest.TestCounts", Reader.TestCounts);
+  Run("Peg.LiteralTest.TestCalls", Literal.TestCalls);
+  Run("Peg.LiteralTest.TestPlainGrammar", Literal.TestPlainGrammar);
+  Run("Formats.ArithmeticTest.TestValues", Arithmetic.TestValues);
+  Run("Formats.ArithmeticTest.TestProblems", Arithmetic.TestProblems);
+  Run("Formats.ArithmeticTest.TestRandom", Arithmetic.TestRandom);
+  Run("Formats.JsonTest.TestTrees", Json.TestTrees);
+  Run("Formats.JsonTest.TestProblems", Json.TestProblems);
+  Run("Formats.JsonTest.TestRandom", Json.TestRandom);
+  Run("Formats.TablesTest.TestCsv", Tables.TestCsv);
+  Run("Formats.TablesTest.TestRandomCsv", Tables.TestRandomCsv);
+  Run("Formats.TablesTest.TestIni", Tables.TestIni);
+  Run("Formats.PracticeTest.TestGps", Practice.TestGps);
+  Run("Formats.PracticeTest.TestStatement", Practice.TestStatement);
+  Run("Formats.PracticeTest.TestAccess", Practice.TestAccess);
+  Run("ReadmeTest.TestPrograms", ReadmeTest.TestPrograms);
+  ASSERT(ran > 0)
+RETURN 0 END main;
+
+END Main.

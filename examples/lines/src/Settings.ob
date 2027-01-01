@@ -1,0 +1,4 @@
+@hint(derive; provider=Collections.List)
+MODULE Settings;
+TYPE Item* = RECORD name*, value*: STRING END;
+END Settings.

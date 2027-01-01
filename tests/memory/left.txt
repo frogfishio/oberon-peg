@@ -1,0 +1,8 @@
+nodes 4
+1:5: expected Number
+1:4: nested too deeply
+1:2: this text takes too much work
+actions 5
+1:4: enough
+Peg.GetText asks for x, but the grammar keeps nothing under that name
+Peg.On names Other, but the grammar never goes to it

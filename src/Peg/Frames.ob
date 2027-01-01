@@ -1,0 +1,12 @@
+@hint(derive; provider=Collections.List)
+(** Internal to `Peg`: no program should import it, and it may change in any version. The stack of a running parse. *)
+MODULE Peg.Frames;
+TYPE
+  Item* = RECORD
+    back*: INTEGER;    (* where to go on: after a call, or when a choice fails *)
+    pos*: INTEGER;     (* place in the text *)
+    nodes*: INTEGER;   (* nodes at that time *)
+    kind*: INTEGER;    (* the rule of a call, or one of the negative kinds in Peg *)
+    node*: INTEGER     (* the node of a call, or -1 *)
+  END;
+END Peg.Frames.

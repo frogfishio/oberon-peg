@@ -1,0 +1,72 @@
+MODULE Main;
+(* What is left behind, and what happens without memory. test.sh looks at the count of live records that Oberon prints.
+   `left` takes every way out of a parse and a reading. `little N` parses a list of N numbers in a small heap.
+   `filled N K` does it in a heap that already holds K pieces. *)
+IMPORT Console := IO.Console, Host, Peg, Text;
+
+CONST
+  List = "List <- Number (',' Number)*\nNumber <- [0-9]+";
+
+TYPE Count = RECORD (Peg.State) runs, refuseAt: INTEGER; misspell: BOOLEAN END;
+
+PROCEDURE Note(VAR s: Peg.State; VAR m: Peg.Match);
+VAR x: STRING;
+BEGIN
+  CASE s OF Count:
+    INC(s.runs); IF s.misspell THEN Peg.GetText(m, "x", x) END;
+    IF s.runs = s.refuseAt THEN Peg.Refuse(m, "", "enough") END
+  END
+END Note;
+
+PROCEDURE Say(s: STRING);
+BEGIN ASSERT(Console.PrintLine(s) = 0)
+END Say;
+
+PROCEDURE Parsed(source, text: STRING; steps, open: INTEGER);
+VAR g: Peg.Grammar; t: Peg.Tree; at: INTEGER;
+BEGIN
+  ASSERT(Peg.Compile(source, g, at) = Peg.Ok);
+  IF Peg.ParseWithin(g, text, steps, open, t) THEN Say("nodes " + Text.FromInt(Peg.Size(t))) ELSE Say(Peg.Problem(t)) END
+END Parsed;
+
+PROCEDURE Acted(bind: STRING; refuseAt: INTEGER; misspell: BOOLEAN);
+VAR r: Peg.Reader; s: Count; problem: STRING;
+BEGIN
+  Peg.Prepare(r, "A <- '(' A ')' / B -> Note\nB <- b:'b' -> Note"); Peg.On(r, bind, Note); s.refuseAt := refuseAt; s.misspell := misspell;
+  IF Peg.Read(r, "(((b)))", s, problem) THEN Say("actions " + Text.FromInt(s.runs)) ELSE Say(problem) END
+END Acted;
+
+PROCEDURE Little(numbers: INTEGER);
+VAR g: Peg.Grammar; t: Peg.Tree; s, more: STRING; at: INTEGER;
+BEGIN
+  ASSERT(Peg.Compile(List, g, at) = Peg.Ok); more := "1,";
+  WHILE numbers > 0 DO IF ODD(numbers) THEN s := s + more END; more := more + more; numbers := numbers DIV 2 END;
+  more := ""; s := s + "1";
+  IF Peg.Parse(g, s, t) THEN Say("nodes " + Text.FromInt(Peg.Size(t)))
+  ELSE Say(Peg.Problem(t)); ASSERT(Peg.Status(t) = Peg.NoMemory) END;
+  ASSERT(Peg.Parse(g, "1,2", t) & (Peg.Size(t) = 3)); Say("and it goes on")
+END Little;
+
+(* Hold `pieces` pieces of 1 KB, then parse. With few the parse succeeds, with more the finished tree finds no room. *)
+PROCEDURE Filled(numbers, pieces: INTEGER);
+VAR held: ARRAY 2000 OF STRING; g: Peg.Grammar; t: Peg.Tree; s, piece: STRING; i, at: INTEGER;
+BEGIN
+  ASSERT(Peg.Compile(List, g, at) = Peg.Ok); FOR i := 1 TO numbers DO s := s + "1," END; s := s + "1";
+  FOR i := 1 TO 1024 DO piece := piece + "x" END; FOR i := 0 TO pieces - 1 DO held[i] := piece + Text.FromInt(i) END;
+  IF Peg.Parse(g, s, t) THEN ASSERT(Peg.Size(t) = numbers + 2); Say("a tree") ELSE Say(Peg.Problem(t)) END
+END Filled;
+
+PROCEDURE main(): INTEGER;
+VAR n, k, at: INTEGER;
+BEGIN
+  IF Host.Arg(1) = "left" THEN
+    Parsed(List, "1,2,3", 1000, 100); Parsed(List, "1,2,", 1000, 100); Parsed("A <- '(' A ')' / 'a'", "((((a))))", 1000, 3);
+    Parsed("A <- '(' A ')' / 'a'", "((((a))))", 5, 100);
+    Acted("Note", 0, FALSE); Acted("Note", 2, FALSE); Acted("Note", 0, TRUE); Acted("Other", 0, FALSE)
+  ELSE
+    ASSERT(Text.ParseInt(Host.Arg(2), n, at) = 0);
+    IF Host.Arg(1) = "little" THEN Little(n) ELSE ASSERT(Text.ParseInt(Host.Arg(3), k, at) = 0); Filled(n, k) END
+  END
+RETURN 0 END main;
+
+END Main.

@@ -1,0 +1,16 @@
+MODULE CalcTest;
+IMPORT Calc;
+
+PROCEDURE TestResults*;
+BEGIN
+  ASSERT(Calc.Result("2*(3+4)") = "14"); ASSERT(Calc.Result("10 - 4 - 3 ") = "3"); ASSERT(Calc.Result("100/5/2") = "10");
+  ASSERT(Calc.Result("2 * )") = "1:5: expected Factor")
+END TestResults;
+
+PROCEDURE TestNoValue*;
+BEGIN
+  ASSERT(Calc.Result("1 + 6/(3-3)") = "1:7: this is zero");
+  ASSERT(Calc.Result("99999999999999999999") = "1:1: this number is too large")
+END TestNoValue;
+
+END CalcTest.

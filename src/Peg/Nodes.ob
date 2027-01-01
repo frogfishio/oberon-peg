@@ -1,0 +1,11 @@
+@hint(derive; provider=Collections.List)
+(** Internal to `Peg`: no program should import it, and it may change in any version. The nodes of a running parse, each before its
+    children. *)
+MODULE Peg.Nodes;
+TYPE
+  Item* = RECORD
+    rule*, depth*: INTEGER;
+    start*, stop*: INTEGER;   (* its characters: start up to, not including, stop *)
+    after*: INTEGER           (* the first node that is not inside it *)
+  END;
+END Peg.Nodes.

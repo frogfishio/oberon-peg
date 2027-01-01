@@ -1,0 +1,59 @@
+MODULE Check;
+IMPORT Out, Peg;
+
+(* A failure prints both sides before it ends the program. *)
+PROCEDURE Same*(got, want, what: STRING);
+BEGIN
+  IF got # want THEN Out.String("for  " + what + "\ngot  " + got + "\nwant " + want + "\n"); ASSERT(FALSE) END
+END Same;
+
+PROCEDURE Equal*(got, want: INTEGER; what: STRING);
+BEGIN Same(Out.IntText(got), Out.IntText(want), what)
+END Equal;
+
+PROCEDURE Compiled*(source: STRING; VAR g: Peg.Grammar);
+VAR at, status: INTEGER;
+BEGIN
+  Same(Peg.Explain(source), "", source);
+  status := Peg.Compile(source, g, at); ASSERT(status = Peg.Ok)
+END Compiled;
+
+(* The whole tree as text, such as Sum(Number'1' AddOp'+'). Only nodes without others inside show their text. *)
+PROCEDURE Shown*(t: Peg.Tree; n: INTEGER): STRING;
+VAR s: STRING; k: INTEGER;
+BEGIN
+  s := Peg.Name(t, n); k := Peg.First(t, n);
+  IF k = Peg.None THEN s := s + "'" + Peg.Text(t, n) + "'"
+  ELSE
+    s := s + "("; 
+    WHILE k # Peg.None DO s := s + Shown(t, k); k := Peg.Next(t, k); IF k # Peg.None THEN s := s + " " END END;
+    s := s + ")"
+  END
+RETURN s END Shown;
+
+(* The tree, or the problem. *)
+PROCEDURE Result*(g: Peg.Grammar; text: STRING): STRING;
+VAR t: Peg.Tree; s: STRING;
+BEGIN
+  IF Peg.Parse(g, text, t) THEN s := Shown(t, Peg.Root); Same(Peg.Problem(t), "", text) ELSE s := Peg.Problem(t) END
+RETURN s END Result;
+
+(* 0 to n - 1, the same numbers in every run. *)
+PROCEDURE Random*(VAR seed: INTEGER; n: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN (seed DIV 65536) MOD n END Random;
+
+(* By doubling, so that a long text is not copied again for each piece. *)
+PROCEDURE Times*(s: STRING; n: INTEGER): STRING;
+VAR r: STRING;
+BEGIN
+  WHILE n > 0 DO IF ODD(n) THEN r := r + s END; s := s + s; n := n DIV 2 END
+RETURN r END Times;
+
+(* The tree, or the problem, of one text by one grammar. *)
+PROCEDURE Gives*(source, text, want: STRING);
+VAR g: Peg.Grammar;
+BEGIN Compiled(source, g); Same(Result(g, text), want, source + "\n" + text)
+END Gives;
+
+END Check.
